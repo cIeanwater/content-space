@@ -811,5 +811,277 @@ def test_dom_element_id_and_helper_function_integrity() -> None:
         )
 
 
+def _extract_js_function_body(js: str, fn_name: str) -> str:
+    """Extract the full source slice of a named JS function using balanced-brace scanning."""
+    match = re.search(rf"\b(?:async\s+)?function\s+{re.escape(fn_name)}\s*\(", js)
+    assert match, f"JS function not found: {fn_name}"
+    start = match.start()
+    brace_start = js.index("{", match.end())
+    depth = 0
+    i = brace_start
+    n = len(js)
+    while i < n:
+        ch = js[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            while i < n and js[i] != quote:
+                if js[i] == "\\":
+                    i += 2
+                    continue
+                i += 1
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and js[i + 1] == "/":
+            i += 2
+            while i < n and js[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and js[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (js[i] == "*" and js[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return js[start : i + 1]
+        i += 1
+    raise AssertionError(f"Unclosed braces in JS function: {fn_name}")
+
+
+def test_video_playback_high_res_media_streaming_and_mime_kind_guard() -> None:
+    """[P0] Verify Web /api/media priority, strict data: MIME-by-kind validation, and Slide 01 video poster fallback."""
+    js = _extract_inline_js(get_app_html())
+
+    img_guard = _extract_js_function_body(js, "isSafeImageDataUrl")
+    aud_guard = _extract_js_function_body(js, "isSafeAudioDataUrl")
+    vid_guard = _extract_js_function_body(js, "isSafeVideoDataUrl")
+    kind_guard = _extract_js_function_body(js, "isDataUrlMatchingKind")
+
+    assert "data:image\\/" in img_guard
+    assert "data:audio\\/" in aud_guard
+    assert "data:video\\/" in vid_guard
+    assert 'k === "video"' in kind_guard and "isSafeVideoDataUrl(" in kind_guard
+    assert 'k === "audio"' in kind_guard and "isSafeAudioDataUrl(" in kind_guard
+    assert 'k === "image"' in kind_guard and "isSafeImageDataUrl(" in kind_guard
+
+    resolve_body = _extract_js_function_body(js, "resolveAssetUrl")
+    web_media_pos = resolve_body.index('"/api/media?path=" + encodeURIComponent(p)')
+    inline_fallback_pos = resolve_body.index("meta.preview_data_url")
+    assert web_media_pos < inline_fallback_pos, (
+        "Web mode /api/media streaming must take precedence over downscaled preview_data_url thumbnails"
+    )
+    assert 'bridge.mode === "web"' in resolve_body[:web_media_pos]
+    assert "isDataUrlMatchingKind(" in resolve_body[inline_fallback_pos:]
+
+    cinema_body = _extract_js_function_body(js, "renderCinemaVideoCard")
+    assert "videoAsset.metadata.preview_data_url" in cinema_body
+    assert "isSafeImageDataUrl(videoAsset.metadata.preview_data_url)" in cinema_body
+    assert "if (!coverUrl && videoPreviewDataUrl)" in cinema_body
+    assert 'poster="' in cinema_body
+
+
+def test_direct_reply_nested_dispatch_result_modes_sanitized_text_and_reload_hydration() -> None:
+    """[P0] Verify nested dispatch_result unwrapping, 5-mode classification, sanitized reply text, and reload receipts."""
+    js = _extract_inline_js(get_app_html())
+
+    mode_fn = _extract_js_function_body(js, "classifyDirectReplyMode")
+    for mode_name in (
+        "official_api",
+        "official_api_queued",
+        "external_mcp",
+        "external_mcp_fallback_local",
+        "local_direct_dispatch",
+    ):
+        assert f'"{mode_name}"' in mode_fn, f"Missing dispatch mode handling for {mode_name}"
+    assert "本地直回就绪（已复制，可直达后台粘贴）" in mode_fn
+
+    send_fn = _extract_js_function_body(js, "sendDirectReplyFromCard")
+    assert "res.dispatch_result" in send_fn
+    assert "dr.success === false" in send_fn
+    assert "res.reply_draft.suggested_reply" in send_fn
+    assert "copyTextToClipboard(sanitizedReplyText)" in send_fn
+    assert "reply_text: sanitizedReplyText" in send_fn
+    assert "classifyDirectReplyMode(" in send_fn
+
+    hydrate_fn = _extract_js_function_body(js, "hydrateState")
+    assert "data.success !== false" in hydrate_fn
+    assert "!data.dispatch_result || data.dispatch_result.success !== false" in hydrate_fn
+    assert "data.dispatch_result" in hydrate_fn
+    assert "singleReply.suggested_reply" in hydrate_fn
+    assert "hydrateReceiptFromFeedbackItem" in hydrate_fn
+
+    receipt_hydrator = _extract_js_function_body(js, "hydrateReceiptFromFeedbackItem")
+    for field in ("replied_at", "replied_text", "dispatch_mode", "studio_url"):
+        assert field in receipt_hydrator, f"Missing reload receipt hydration field: {field}"
+
+
+def test_live_sync_multi_platform_filter_guard_engagement_delta_and_new_likes_delta() -> None:
+    """[P0] Verify multi/all platform label & filter guard, engagement_delta recognition, and new_likes_delta toast."""
+    js = _extract_inline_js(get_app_html())
+
+    meta_fn = _extract_js_function_body(js, "getPlatformMeta")
+    assert 'pid === "multi" || pid === "all"' in meta_fn
+    assert "全域多平台" in meta_fn
+
+    events_fn = _extract_js_function_body(js, "getRecentSyncEvents")
+    assert 'kind === "engagement_delta"' in events_fn
+    assert "likes_delta" in events_fn and "views_delta" in events_fn
+
+    popover_fn = _extract_js_function_body(js, "renderLiveEventsPopover")
+    assert 'ev.kind === "engagement_delta"' in popover_fn
+    assert 'ev.priority === "critical_alert" || ev.kind === "alert"' in popover_fn
+    assert '"🚨"' in popover_fn and '"🔥"' in popover_fn
+    assert '"analytics"' in popover_fn and '"hub"' in popover_fn
+
+    inbox_fn = _extract_js_function_body(js, "renderInboxAndPersonas")
+    burst_pos = inbox_fn.index("⚡ 最新点赞波峰")
+    burst_slice = inbox_fn[max(0, burst_pos - 650) : burst_pos + 750]
+    assert 'ev.kind === "engagement_delta"' in burst_slice
+    assert 'ev.platform === "multi"' in burst_slice
+
+    jump_pos = js.index('action === "jump-live-event"')
+    jump_slice = js[jump_pos : jump_pos + 650]
+    assert 'PLATFORM_IDS.includes(plat) ? plat : "all"' in jump_slice
+
+    sync_fn = _extract_js_function_body(js, "runLiveSync")
+    new_likes_pos = sync_fn.index("res.new_likes_delta")
+    sync_new_likes_pos = sync_fn.index("syncObj.new_likes_delta")
+    legacy_likes_pos = sync_fn.index("syncObj.likes_delta")
+    assert new_likes_pos < sync_new_likes_pos < legacy_likes_pos
+
+
+def test_ai_feedback_curation_fidelity_is_curated_and_security_exclusions() -> None:
+    """[P1] Verify prompt-injection/phishing/spam/low_noise exclusion from AI curation & strict backend is_curated gating."""
+    js = _extract_inline_js(get_app_html())
+
+    excl_fn = _extract_js_function_body(js, "isExcludedFromCuratedFeedback")
+    for excluded_prefix in (
+        "security_prompt_injection",
+        "security_url_or_phishing_risk",
+        "security_phishing",
+        "spam",
+        "leadgen",
+        "low_noise",
+    ):
+        assert excluded_prefix in excl_fn, f"Missing security/noise curation exclusion: {excluded_prefix}"
+    assert 'p === "low_noise"' in excl_fn
+
+    derive_fn = _extract_js_function_body(js, "deriveFeedbackValueMeta")
+    assert "security_prompt_injection" in derive_fn
+    assert "security_url_or_phishing_risk" in derive_fn
+    assert "安全拦截预警" in derive_fn
+    # Ensure raw English debug triage_reason strings with spaces cannot leak into whyValuable
+    assert r"!/^[a-z0-9_:-]+$/i.test(reasonRaw)" not in derive_fn
+
+    unified_fn = _extract_js_function_body(js, "buildUnifiedFeedbackItems")
+    assert "is_excluded_from_curated" in unified_fn
+    assert "!excludedFromCurated && Boolean(" in unified_fn
+
+    inbox_fn = _extract_js_function_body(js, "renderInboxAndPersonas")
+    assert "if (x.is_excluded_from_curated || x.priority === \"low_noise\") return false;" in inbox_fn
+    assert "if (state.curatedFeedbackLoaded)" in inbox_fn
+    assert "return Boolean(x.is_curated) && x.value_score >= minScoreThreshold;" in inbox_fn
+    assert "state.inboxMinScore" in inbox_fn
+
+
+def test_hydrate_state_approval_gate_partial_mcp_merge_initial_tab_and_bridges_map() -> None:
+    """[P1] Verify approval-gate phantom IR block, dashboardLoaded guard, partial MCP platform merge, initial_tab & bridges."""
+    js = _extract_inline_js(get_app_html())
+    hydrate_fn = _extract_js_function_body(js, "hydrateState")
+
+    # 1. Approval gate phantom IR & artifact wipe prevention
+    assert "var isApprovalGated = Boolean(data.requires_approval || data.requires_user_approval);" in hydrate_fn
+    assert "if (!isApprovalGated && singleIr" in hydrate_fn
+    assert "if (data.artifacts !== undefined && !isApprovalGated)" in hydrate_fn
+
+    # 2. dashboardLoaded set ONLY on full dashboard keys (contents + platform_specs), NOT on partial metrics
+    assert "var hasFullDashboardKeys = Array.isArray(rawContents) && Array.isArray(rawSpecs);" in hydrate_fn
+    assert hydrate_fn.count("state.dashboardLoaded = true;") == 1
+
+    # 3. Partial single-platform merge guard works even without info.toolName (MCP host tool-result)
+    #    while preventing multi-platform duplication on cs_triage_comment / cs_send_direct_reply
+    assert "var isPartialPlatformMerge = Boolean(scopedPlatform && data.contents === undefined && rawContents === undefined);" in hydrate_fn
+    assert hydrate_fn.count("isPartialPlatformMerge") >= 5
+    assert "allowArgPlatformScope" in hydrate_fn
+    merge_fn = _extract_js_function_body(js, "mergePlatformScopedList")
+    assert "hasOtherPlatInIncoming" in merge_fn
+    assert "seenIds" in merge_fn
+
+    # 4. initial_tab support from open_content_space(tab=...)
+    tab_fn = _extract_js_function_body(js, "resolveInitialTabName")
+    for alias in ("showcase", "create", "studio", "analytics", "inbox", "models", "routes"):
+        assert f"{alias}:" in tab_fn
+    assert "data.initial_tab" in hydrate_fn
+    assert "switchTab(requestedInitialTab)" in hydrate_fn
+
+    # 5. bridges Array -> platform-indexed map + bridge.enabled !== false check
+    assert "if (Array.isArray(data.bridges))" in hydrate_fn
+    assert "indexedBridges[String(b.platform)] = b;" in hydrate_fn
+    conn_fn = _extract_js_function_body(js, "resolveEffectiveConnectorMode")
+    assert "bridge.enabled !== false" in conn_fn
+
+
+def test_vertical_9_16_video_aspect_allow_live_api_and_workspace5_presets() -> None:
+    """[P1] Verify 9:16 vertical video stage, source_modality estimate, allow_live_api toggle, and Workspace 5 presets."""
+    html = get_app_html()
+    js = _extract_inline_js(html)
+
+    # 1. 9:16 vertical video stage & composer aspect pill
+    assert ".cinema-card.is-vertical" in html
+    assert ".cinema-stage.is-vertical" in html
+    assert "aspect-ratio: 9 / 16" in html
+    assert 'id="comp-video-aspect"' in html
+    assert 'data-action="select-video-aspect"' in html
+    assert "16:9 横屏" in html and "9:16 竖屏" in html
+
+    aspect_fn = _extract_js_function_body(js, "resolveVideoAspectArgForComposer")
+    assert 'sourceModality === "video_short" ? "9:16" : "auto"' in aspect_fn
+
+    composer_fn = _extract_js_function_body(js, "collectComposerInputs")
+    assert "video_aspect_ratio: resolveVideoAspectArgForComposer(source_modality)" in composer_fn
+    assert "allow_live_api: isAllowLiveApiEnabled()" in composer_fn
+
+    # 2. cs_estimate_cost receives source_modality without unsupported kwargs
+    est_window = _extract_call_tool_windows(js, "cs_estimate_cost", span=260)
+    assert "source_modality: inp.source_modality" in est_window
+    assert "allow_live_api" not in est_window
+    assert "video_aspect_ratio" not in est_window
+
+    # 3. allow_live_api checkbox & wiring across cs_adapt_content, cs_triage_comment, cs_curate_valuable_feedback
+    assert "☁️ 调用实时云端模型改写 (allow_live_api)" in html
+    assert re.search(r'<input\b[^>]*type="checkbox"[^>]*data-action="toggle-allow-live-api"', html)
+    cloud_fn = _extract_js_function_body(js, "hasAnyLiveCloudProvider")
+    assert "p.gemini || p.openai || p.deepseek || p.openai_compat" in cloud_fn
+    assert "local_deterministic" not in cloud_fn
+    assert "allow_live_api: isAllowLiveApiEnabled()" in _extract_call_tool_windows(js, "cs_triage_comment", span=260)
+    assert "allow_live_api: isAllowLiveApiEnabled()" in _extract_js_function_body(js, "runCurateFeedback")
+
+    # 4. Workspace 5 providers, Hydrogen defaults, and one-click preset persistence
+    models_fn = _extract_js_function_body(js, "renderModelsAndBudget")
+    prov_select = re.search(r'<select class="select route-provider".*?</select>', models_fn, flags=re.S)
+    assert prov_select, "Missing .route-provider <select> in Workspace 5"
+    prov_options = re.findall(r'option value="([^"]+)"', prov_select.group(0))
+    assert prov_options == ["gemini", "openai", "deepseek", "openai_compat", "local_deterministic"]
+
+    split_fn = _extract_js_function_body(js, "splitRoutesAndEnsureDefaults")
+    assert re.search(r'deep_rewrite:\s*\{\s*provider:\s*"gemini",\s*model:\s*"gemini-4-hydrogen"', split_fn)
+    assert re.search(r'fast_triage:\s*\{\s*provider:\s*"gemini",\s*model:\s*"gemini-3\.5-flash-lite"', split_fn)
+    assert re.search(r'persona_reply:\s*\{\s*provider:\s*"gemini",\s*model:\s*"gemini-4-hydrogen"', split_fn)
+
+    for preset_id in ("hydrogen_saver", "ultra_flash_lite", "openai_saver"):
+        assert f'data-preset="{preset_id}"' in models_fn, f"Missing Workspace 5 preset button: {preset_id}"
+
+    preset_fn = _extract_js_function_body(js, "applyRoutePreset")
+    assert 'callTool("cs_update_routes"' in preset_fn
+    assert "preset_name: p.presetName" in preset_fn
+    assert "budget_threshold_usd: Number(state.draftBudgetUsd)" in preset_fn
+
+
+
 
 

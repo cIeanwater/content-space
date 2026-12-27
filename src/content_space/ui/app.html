@@ -1341,6 +1341,21 @@
       display: block;
     }
 
+    .cinema-card.is-vertical {
+      max-width: 420px;
+    }
+
+    .cinema-stage.is-vertical {
+      aspect-ratio: 9 / 16;
+      max-height: 620px;
+      margin: 0 auto;
+    }
+
+    .cinema-stage.is-vertical video,
+    .cinema-stage.is-vertical img {
+      object-fit: contain;
+    }
+
     .cinema-duration {
       position: absolute;
       right: 12px;
@@ -2126,9 +2141,16 @@
                   <div class="field-label">选择目标平台 (<span id="comp-plat-count">8</span>/8)</div>
                   <div class="chip-grid" id="comp-platforms"></div>
                 </div>
-                <div class="field" style="margin-bottom:0;">
+                <div class="field">
                   <div class="field-label">跨模态视频生成档位 (Video Tier)</div>
                   <div class="tier-list" id="comp-video-tier"></div>
+                </div>
+                <div class="field" style="margin-bottom:0;">
+                  <div class="field-label">
+                    <span>视频画幅比例 (Video Aspect Ratio)</span>
+                    <span id="comp-aspect-readout" class="mono" style="font-weight:500;font-size:11px;color:var(--color-brand);">当前生效: 16:9 横屏</span>
+                  </div>
+                  <div id="comp-video-aspect"></div>
                 </div>
               </div>
             </div>
@@ -2204,6 +2226,8 @@
         "youtube"
       ];
 
+      const PLATFORM_IDS = PLATFORM_ORDER.slice();
+
       const PLATFORM_META = {
         zhihu:       { name: "知乎",       short: "知", accent: "#056de8", modalityLabel: "深度专栏 Markdown", ratio: "16:9" },
         xiaohongshu: { name: "小红书",     short: "红", accent: "#ff2442", modalityLabel: "3:4 视觉图文卡片", ratio: "3:4" },
@@ -2216,11 +2240,14 @@
       };
 
       const CONNECTOR_LABELS = {
-        official_api:   { text: "API直连",   cls: "pill-success" },
-        export_bundle:  { text: "一键包",    cls: "" },
-        external_mcp:   { text: "外部MCP",   cls: "pill-brand" },
-        browser_assist: { text: "半自动辅助", cls: "pill-warning" },
-        sandbox_mock:   { text: "本地沙盒",   cls: "" }
+        official_api:                { text: "API直连",    cls: "pill-success" },
+        official_api_queued:         { text: "API已排队",  cls: "pill-success" },
+        export_bundle:               { text: "一键包",     cls: "" },
+        external_mcp:                { text: "外部MCP",    cls: "pill-brand" },
+        external_mcp_fallback_local: { text: "本地直回",   cls: "pill-warning" },
+        local_direct_dispatch:       { text: "本地直回",   cls: "pill-brand" },
+        browser_assist:              { text: "半自动辅助", cls: "pill-warning" },
+        sandbox_mock:                { text: "本地沙盒",   cls: "" }
       };
 
       const VIDEO_TIERS = [
@@ -2258,8 +2285,8 @@
         { group: "高性价比省钱主力 (推荐)", value: "gemini-3.5-flash-lite",    provider: "gemini",              label: "gemini-3.5-flash-lite · 极速超低成本分诊/交互" },
         { group: "高性价比省钱主力 (推荐)", value: "gemini-3.1-flash-lite",    provider: "gemini",              label: "gemini-3.1-flash-lite · 轻量批处理省钱模型" },
         { group: "高性价比省钱主力 (推荐)", value: "gemini-helium",            provider: "gemini",              label: "gemini-helium · 均衡全能推理主力" },
-        { group: "高性价比省钱主力 (推荐)", value: "gpt-4o-mini",              provider: "openai_compat",       label: "gpt-4o-mini · OpenAI兼容高性价比轻量" },
-        { group: "高性价比省钱主力 (推荐)", value: "deepseek-chat",            provider: "openai_compat",       label: "deepseek-chat · 高性价比中文深度技术写作" },
+        { group: "高性价比省钱主力 (推荐)", value: "gpt-4o-mini",              provider: "openai",              label: "gpt-4o-mini · OpenAI高性价比轻量主力" },
+        { group: "高性价比省钱主力 (推荐)", value: "deepseek-chat",            provider: "deepseek",            label: "deepseek-chat · 高性价比中文深度技术写作" },
         { group: "旗舰推理与多模态专用",    value: "gemini-4-neon",            provider: "gemini",              label: "gemini-4-neon · 旗舰创意与长上下文" },
         { group: "旗舰推理与多模态专用",    value: "gemini-4-carbon",          provider: "gemini",              label: "gemini-4-carbon · 深度复杂推理" },
         { group: "旗舰推理与多模态专用",    value: "gemini-decision-2",        provider: "gemini",              label: "gemini-decision-2 · 精准风险与路由决策" },
@@ -2510,6 +2537,15 @@
       }
 
       function getPlatformMeta(pid) {
+        if (pid === "multi" || pid === "all") {
+          return {
+            name: "全域多平台",
+            short: "全",
+            accent: "#2563eb",
+            modalityLabel: "八端全域动态汇总",
+            ratio: "16:9"
+          };
+        }
         if (pid && Object.prototype.hasOwnProperty.call(PLATFORM_META, pid)) {
           return PLATFORM_META[pid];
         }
@@ -2534,6 +2570,7 @@
         xhsSlideIndex: 0,
 
         dashboardLoaded: false,
+        curatedFeedbackLoaded: false,
         contentIrFocusedByTool: false,
         contents: [],
         artifacts: [],
@@ -2553,7 +2590,7 @@
         extraPlatformRoutes: [],
         platformSpecs: [],
         bridges: {},
-        providerStatus: { gemini: false, openai_compat: false, local_deterministic: true },
+        providerStatus: { gemini: false, openai: false, deepseek: false, openai_compat: false, local_deterministic: true },
         budgetThresholdUsd: 0.20,
 
         // Global Live Sync & Auto-Refresh state
@@ -2568,6 +2605,9 @@
         composerMode: "edit", // "edit" | "preview"
         targetPlatforms: PLATFORM_ORDER.slice(),
         videoTier: "l1_motion_slides",
+        videoAspectRatio: "auto", // "auto" | "16:9" | "9:16"
+        allowLiveApi: false,
+        allowLiveApiTouched: false,
         approvedHighCost: false,
         lastEstimate: null,
         lastPublishResults: {},
@@ -2581,6 +2621,7 @@
         inboxFilter: "ai_curated", // "ai_curated" | "all_latest" | "critical_alerts" | "replied_ledger"
         inboxPlatformFilter: "all",
         minValueScore: 75,
+        inboxMinScore: 75,
         showTriageSimulator: false,
         simDraft: {
           plat: "zhihu",
@@ -2691,26 +2732,70 @@
         }
       }
 
-      function isSafeMediaDataUrl(rawUrl) {
+      function isSafeImageDataUrl(rawUrl) {
         if (!rawUrl || typeof rawUrl !== "string") return false;
-        return /^data:(?:image\/(?:png|jpeg|jpg|webp|gif|avif|bmp)|audio\/[a-z0-9.+-]+|video\/[a-z0-9.+-]+);/i.test(rawUrl.trim());
+        return /^data:image\/(?:png|jpeg|jpg|webp|gif|avif|bmp);/i.test(rawUrl.trim());
+      }
+
+      function isSafeAudioDataUrl(rawUrl) {
+        if (!rawUrl || typeof rawUrl !== "string") return false;
+        return /^data:audio\/[a-z0-9.+-]+;/i.test(rawUrl.trim());
+      }
+
+      function isSafeVideoDataUrl(rawUrl) {
+        if (!rawUrl || typeof rawUrl !== "string") return false;
+        return /^data:video\/[a-z0-9.+-]+;/i.test(rawUrl.trim());
+      }
+
+      function isSafeMediaDataUrl(rawUrl) {
+        return isSafeImageDataUrl(rawUrl) || isSafeAudioDataUrl(rawUrl) || isSafeVideoDataUrl(rawUrl);
+      }
+
+      function isDataUrlMatchingKind(rawUrl, kind) {
+        if (!rawUrl || typeof rawUrl !== "string") return false;
+        var k = String(kind || "").trim().toLowerCase();
+        if (k === "video") return isSafeVideoDataUrl(rawUrl);
+        if (k === "audio") return isSafeAudioDataUrl(rawUrl);
+        if (k === "image") return isSafeImageDataUrl(rawUrl);
+        return isSafeMediaDataUrl(rawUrl);
       }
 
       function resolveAssetUrl(asset) {
         if (!asset || typeof asset !== "object") return "";
-        var meta = (asset.metadata && typeof asset.metadata === "object") ? asset.metadata : {};
-        var inlineUrl = meta.preview_data_url || meta.data_url || meta.audio_data_url || meta.video_data_url || "";
-        if (typeof inlineUrl === "string" && (isSafeMediaDataUrl(inlineUrl) || inlineUrl.indexOf("blob:") === 0)) {
-          return inlineUrl;
-        }
+        var kind = String(asset.kind || "").trim().toLowerCase();
         var p = String(asset.path || "").trim();
-        if (isSafeMediaDataUrl(p) || p.indexOf("blob:") === 0) {
-          return p;
-        }
-        if (bridge.mode === "web" && p) {
+        var isFileProto = (typeof window !== "undefined" && window.location && window.location.protocol === "file:");
+
+        // 1. In Local Web HTTP mode, prefer streaming full-resolution PNG/WAV/MP4 directly via /api/media FIRST!
+        if (bridge.mode === "web" && !isFileProto && !bridge.isStandaloneFallback && p) {
           if (isSafeHttpUrl(p)) return p;
-          if (p.indexOf("://") === -1) {
+          if (p.indexOf("data:") !== 0 && p.indexOf("blob:") !== 0 && p.indexOf("://") === -1) {
             return "/api/media?path=" + encodeURIComponent(p);
+          }
+        }
+
+        // 2. Direct blob: or kind-validated data: path
+        if (p) {
+          if (p.indexOf("blob:") === 0) return p;
+          if (isDataUrlMatchingKind(p, kind)) return p;
+          if (bridge.mode === "web" && isSafeHttpUrl(p)) return p;
+        }
+
+        // 3. Inline data:/blob: fallback (MCP App mode or standalone fallback), strictly matching MIME family to asset.kind
+        var meta = (asset.metadata && typeof asset.metadata === "object") ? asset.metadata : {};
+        var candidates = kind === "video"
+          ? [meta.video_data_url, meta.data_url, meta.preview_data_url]
+          : (kind === "audio"
+            ? [meta.audio_data_url, meta.data_url, meta.preview_data_url]
+            : [meta.preview_data_url, meta.data_url, meta.image_data_url]);
+
+        for (var i = 0; i < candidates.length; i++) {
+          var cand = candidates[i];
+          if (typeof cand === "string" && cand) {
+            var trimmedCand = cand.trim();
+            if (trimmedCand.indexOf("blob:") === 0 || isDataUrlMatchingKind(trimmedCand, kind)) {
+              return trimmedCand;
+            }
           }
         }
         return "";
@@ -3344,7 +3429,9 @@
           var self = this;
           if (self.mode === "mcp" || state.isTornDown) return;
           self.mode = "web";
+          self.isStandaloneFallback = false;
           if (typeof window !== "undefined" && window.location && window.location.protocol && !/^https?:$/i.test(window.location.protocol)) {
+            self.isStandaloneFallback = true;
             self.updateModeBadge("Standalone");
             setBusy(false);
             renderAll();
@@ -3359,6 +3446,7 @@
             return parseHttpResponseSafe(resp);
           }).then(function (raw) {
             setBusy(false);
+            self.isStandaloneFallback = false;
             if (raw) {
               var data = extractStructuredPayload(raw) || raw;
               hydrateState(data, { source: "bootstrap" });
@@ -3368,6 +3456,7 @@
           }).catch(function () {
             setBusy(false);
             if (self.mode === "web") {
+              self.isStandaloneFallback = true;
               self.updateModeBadge("Standalone");
             }
             renderAll();
@@ -3514,12 +3603,12 @@
           }
         });
         var defaults = {
-          deep_rewrite:     { provider: "gemini", model: "gemini-helium",             fallback_model: "gemini-3.5-flash-lite", temperature: 0.7, max_cost_usd: 0.15 },
-          fast_triage:      { provider: "gemini", model: "gemini-3.5-flash-lite",     fallback_model: "gemini-3.1-flash-lite", temperature: 0.2, max_cost_usd: 0.02 },
-          persona_reply:    { provider: "gemini", model: "gemini-3.5-flash-lite",     fallback_model: "gemini-3.1-flash-lite", temperature: 0.6, max_cost_usd: 0.03 },
-          image_generation: { provider: "gemini", model: "gemini-nano-banana-2.1",    fallback_model: "local_deterministic",   temperature: 0.7, max_cost_usd: 0.06 },
-          speech_tts:       { provider: "gemini", model: "gemini-3.8-flash-lite-tts", fallback_model: "local_deterministic",   temperature: 0.5, max_cost_usd: 0.05 },
-          video_generation: { provider: "gemini", model: "gemini-omni-1.2-flash",     fallback_model: "local_deterministic",   temperature: 0.7, max_cost_usd: 0.35 }
+          deep_rewrite:     { provider: "gemini", model: "gemini-4-hydrogen",         fallback_model: "gemini-3.5-flash-lite",     temperature: 0.7,  max_cost_usd: 0.04 },
+          fast_triage:      { provider: "gemini", model: "gemini-3.5-flash-lite",     fallback_model: "gemini-3.1-flash-lite",     temperature: 0.2,  max_cost_usd: 0.01 },
+          persona_reply:    { provider: "gemini", model: "gemini-4-hydrogen",         fallback_model: "gemini-3.5-flash-lite",     temperature: 0.65, max_cost_usd: 0.02 },
+          image_generation: { provider: "gemini", model: "gemini-nano-banana-2.1",    fallback_model: "gemini-3.1-flash-lite-image", temperature: 0.7, max_cost_usd: 0.05 },
+          speech_tts:       { provider: "gemini", model: "gemini-3.8-flash-lite-tts", fallback_model: "local_deterministic",       temperature: 0.5,  max_cost_usd: 0.03 },
+          video_generation: { provider: "gemini", model: "gemini-omni-1.2-flash",     fallback_model: "local_deterministic",       temperature: 0.7,  max_cost_usd: 0.40 }
         };
         var baseRoutes = CAPABILITY_META.map(function (cap) {
           var existing = globalMap[cap.id];
@@ -3720,12 +3809,135 @@
         return String(item.reply_id || (cmt && cmt.id) || item.comment_id || item.id || "unknown");
       }
 
+      function hasAnyLiveCloudProvider(ps) {
+        var p = (ps && typeof ps === "object") ? ps : (state.providerStatus || {});
+        return Boolean(p.gemini || p.openai || p.deepseek || p.openai_compat);
+      }
+
+      function isAllowLiveApiEnabled() {
+        return Boolean(state.allowLiveApi);
+      }
+
+      function resolveInitialTabName(rawTab) {
+        var t = String(rawTab || "").trim().toLowerCase();
+        if (!t) return "";
+        var tabMap = {
+          showcase: "showcase",
+          preview: "showcase",
+          create: "create",
+          studio: "create",
+          composer: "create",
+          adapt: "create",
+          analytics: "analytics",
+          hub: "analytics",
+          metrics: "analytics",
+          inbox: "inbox",
+          feedback: "inbox",
+          replies: "inbox",
+          personas: "inbox",
+          models: "models",
+          routes: "models",
+          budget: "models"
+        };
+        return Object.prototype.hasOwnProperty.call(tabMap, t) ? tabMap[t] : "";
+      }
+
+      function classifyDirectReplyMode(rawMode, fallbackPlatform) {
+        var mode = String(rawMode || "").trim();
+        if (!mode) {
+          mode = resolveEffectiveConnectorMode(fallbackPlatform, null, getMetricForPlatform(fallbackPlatform));
+        }
+        if (mode === "official_api") {
+          return { mode: "official_api", isRemote: true, isLocalCopy: false, badgeText: "API直连已投递", cls: "pill-success" };
+        }
+        if (mode === "official_api_queued") {
+          return { mode: "official_api_queued", isRemote: true, isLocalCopy: false, badgeText: "官方API已排队投递", cls: "pill-success" };
+        }
+        if (mode === "external_mcp") {
+          return { mode: "external_mcp", isRemote: true, isLocalCopy: false, badgeText: "外部MCP桥接已投递", cls: "pill-brand" };
+        }
+        if (mode === "external_mcp_fallback_local" || mode === "local_direct_dispatch") {
+          return {
+            mode: mode,
+            isRemote: false,
+            isLocalCopy: true,
+            badgeText: "本地直回就绪（已复制，可直达后台粘贴）",
+            cls: mode === "external_mcp_fallback_local" ? "pill-warning" : "pill-brand"
+          };
+        }
+        var connInfo = CONNECTOR_LABELS[mode] || CONNECTOR_LABELS.export_bundle;
+        return {
+          mode: mode,
+          isRemote: false,
+          isLocalCopy: true,
+          badgeText: "本地直回就绪（已复制，可直达后台粘贴）",
+          cls: connInfo.cls || ""
+        };
+      }
+
+      function hydrateReceiptFromFeedbackItem(item) {
+        if (!item || typeof item !== "object") return;
+        var hasDirectFields = Boolean(
+          item.replied_at ||
+          item.replied_text ||
+          item.dispatch_mode ||
+          item.sent_reply_text ||
+          (item.mode && item.reply_text)
+        );
+        if (!hasDirectFields) return;
+        var cmt = (item.comment && typeof item.comment === "object") ? item.comment : null;
+        var rId = String(item.reply_id || "");
+        var cId = String((cmt && cmt.id) || item.comment_id || "");
+        var rKey = String(rId || cId || item.id || "");
+        if (!rKey) return;
+        var pid = String((cmt && cmt.platform) || item.platform || "zhihu");
+        var prev = state.directReplyReceipts[rKey] || {};
+        var studioLink = (isSafeHttpUrl(item.studio_url) ? item.studio_url : "") ||
+          prev.studio_url ||
+          getPlatformStudioUrl(pid);
+        var repText = String(item.replied_text || item.sent_reply_text || item.reply_text || prev.reply_text || item.suggested_reply || "");
+        var repMode = String(item.dispatch_mode || item.mode || prev.dispatch_mode || "local_direct_dispatch");
+        var repTs = String(item.replied_at || item.timestamp || prev.replied_at || prev.timestamp || item.created_at || "");
+        state.directReplyReceipts[rKey] = Object.assign({}, prev, {
+          sent: true,
+          reply_text: repText,
+          replied_text: repText,
+          dispatch_mode: repMode,
+          studio_url: studioLink,
+          copied: Boolean(prev.copied),
+          replied_at: String(item.replied_at || prev.replied_at || repTs),
+          timestamp: repTs,
+          message: String(item.dispatch_message || item.message || prev.message || "已直接回复")
+        });
+      }
+
+      function mergePlatformScopedList(existingList, incomingList, scopedPlat, idKey, getPlatFn) {
+        var hasOtherPlatInIncoming = incomingList.some(function (x) {
+          var xp = getPlatFn(x);
+          return Boolean(xp && xp !== scopedPlat);
+        });
+        if (hasOtherPlatInIncoming) {
+          return incomingList;
+        }
+        var seenIds = {};
+        incomingList.forEach(function (x) {
+          if (x && x[idKey]) seenIds[String(x[idKey])] = true;
+        });
+        var keepOthers = existingList.filter(function (x) {
+          if (!x) return false;
+          if (x[idKey] && seenIds[String(x[idKey])]) return false;
+          return getPlatFn(x) !== scopedPlat;
+        });
+        return incomingList.concat(keepOthers);
+      }
+
       function hydrateState(data, meta) {
         if (!data || typeof data !== "object") return;
         var info = meta || {};
-        var argPlatform = (info.toolArgs && typeof info.toolArgs.platform === "string" && PLATFORM_ORDER.indexOf(info.toolArgs.platform) >= 0)
-          ? info.toolArgs.platform
+        var rawArgPlat = (info.toolArgs && typeof info.toolArgs.platform === "string")
+          ? info.toolArgs.platform.trim().toLowerCase()
           : "";
+        var argPlatform = PLATFORM_IDS.includes(rawArgPlat) ? rawArgPlat : "";
 
         // Bare array support (e.g., ModelRouteConfig[] from cs_update_routes or curated items from cs_curate_valuable_feedback)
         if (Array.isArray(data)) {
@@ -3735,7 +3947,9 @@
             state.extraPlatformRoutes = splitArr.platformOverrides;
             state.draftRoutes = state.routes.map(function (r) { return Object.assign({}, r); });
           } else if (info.toolName === "cs_curate_valuable_feedback" || (data.length && data[0] && (data[0].why_valuable !== undefined || data[0].value_score !== undefined))) {
+            state.curatedFeedbackLoaded = true;
             var normBareCurated = normalizeCuratedFeedbackList(data, argPlatform);
+            normBareCurated.forEach(hydrateReceiptFromFeedbackItem);
             if (argPlatform) {
               var keepOthers = state.curated_feedback.filter(function (c) { return Boolean(c && c.platform !== argPlatform); });
               state.curated_feedback = normBareCurated.concat(keepOthers);
@@ -3752,26 +3966,36 @@
           data = Object.assign({}, data, data.dashboard);
         }
 
+        var rawContents = data.contents !== undefined ? data.contents : data.content_irs;
+        var rawSpecs = data.platform_specs !== undefined ? data.platform_specs : data.specs;
+        var hasFullDashboardKeys = Array.isArray(rawContents) && Array.isArray(rawSpecs);
+        if (hasFullDashboardKeys) {
+          state.dashboardLoaded = true;
+        }
+
         if (
           info.toolName === "cs_get_dashboard" ||
           info.toolName === "cs_sync_live_updates" ||
           info.toolName === "cs_get_platform_feed" ||
           info.source === "bootstrap"
         ) {
-          if (info.toolName === "cs_get_dashboard" || info.source === "bootstrap") {
+          if ((info.toolName === "cs_get_dashboard" || info.source === "bootstrap") && hasFullDashboardKeys) {
             state.contentIrFocusedByTool = false;
-            state.dashboardLoaded = true;
           }
           state.lastSyncEpochMs = Date.now();
         }
 
-        var scopedPlatform = (typeof data.platform === "string" && PLATFORM_ORDER.indexOf(data.platform) >= 0)
-          ? data.platform
-          : argPlatform;
+        var rawDataPlat = (typeof data.platform === "string") ? data.platform.trim().toLowerCase() : "";
+        var allowArgPlatformScope = !info.toolName ||
+          info.toolName === "cs_get_platform_feed" ||
+          info.toolName === "cs_curate_valuable_feedback";
+        var candScopedPlat = (allowArgPlatformScope ? rawArgPlat : "") || rawDataPlat;
+        var scopedPlatform = PLATFORM_IDS.includes(candScopedPlat) ? candScopedPlat : "";
+        var isPartialPlatformMerge = Boolean(scopedPlatform && data.contents === undefined && rawContents === undefined);
+        var isApprovalGated = Boolean(data.requires_approval || data.requires_user_approval);
 
-        // 1. CanonicalContentIR collections & single objects
-        var rawContents = data.contents !== undefined ? data.contents : data.content_irs;
-        if (rawContents !== undefined) {
+        // 1. CanonicalContentIR collections & single objects (guarded against approval-gate phantom IRs)
+        if (rawContents !== undefined && !isApprovalGated) {
           var incomingContents = normalizeList(rawContents, "id");
           if (state.contentIrFocusedByTool && state.contents.length) {
             incomingContents.forEach(function (c) {
@@ -3780,35 +4004,38 @@
           } else {
             state.contents = incomingContents;
           }
-          state.dashboardLoaded = true;
         }
 
         var singleIr = data.content_ir || data.ir ||
           ((data.content && !Array.isArray(data.content) && typeof data.content === "object" && data.content.title !== undefined) ? data.content : null) ||
           ((typeof data.id === "string" && data.title !== undefined && data.source_modality !== undefined && data.raw_text !== undefined) ? data : null);
-        if (singleIr && typeof singleIr === "object" && singleIr.id) {
+        if (!isApprovalGated && singleIr && typeof singleIr === "object" && singleIr.id) {
           state.contents = upsertById(state.contents, singleIr, "id");
           state.selectedContentId = singleIr.id;
           state.contentIrFocusedByTool = true;
         }
 
-        // 2. AdaptedArtifact collections & single objects
+        // 2. AdaptedArtifact collections & single objects (never wipe artifacts on approval gate or partial platform merges)
         var adaptedCount = 0;
-        if (data.artifacts !== undefined) {
+        if (data.artifacts !== undefined && !isApprovalGated) {
           var incomingArts = normalizeList(data.artifacts, "id");
           adaptedCount += incomingArts.length;
-          if (info.toolName === "cs_adapt_content" || info.toolName === "cs_get_platform_feed" || (rawContents === undefined && incomingArts.length)) {
+          if (isPartialPlatformMerge) {
+            state.artifacts = mergePlatformScopedList(state.artifacts, incomingArts, scopedPlatform, "id", function (a) {
+              return (a && a.platform) || "";
+            });
+          } else if (info.toolName === "cs_adapt_content" || info.toolName === "cs_get_platform_feed" || (rawContents === undefined && incomingArts.length)) {
             incomingArts.forEach(function (a) {
               state.artifacts = upsertById(state.artifacts, a, "id");
             });
-          } else {
+          } else if (rawContents !== undefined) {
             state.artifacts = incomingArts;
           }
         }
 
         var singleArt = data.artifact ||
           ((data.content_id && data.platform && data.modality && data.publish_status !== undefined) ? data : null);
-        if (singleArt && typeof singleArt === "object" && singleArt.id) {
+        if (!isApprovalGated && singleArt && typeof singleArt === "object" && singleArt.id) {
           adaptedCount += 1;
           state.artifacts = upsertById(state.artifacts, singleArt, "id");
         }
@@ -3836,18 +4063,17 @@
           state.lastEstimate = estObj;
         }
 
-        // 5. AccountMetrics (collections or single platform metric from cs_get_platform_feed)
+        // 5. AccountMetrics (collections or partial single-platform merge)
         var rawMetrics = data.metrics !== undefined ? data.metrics : data.account_metrics;
         if (rawMetrics !== undefined) {
           var normMetrics = normalizeList(rawMetrics, "platform");
-          if (info.toolName === "cs_get_platform_feed" && scopedPlatform) {
+          if (isPartialPlatformMerge || (info.toolName === "cs_get_platform_feed" && scopedPlatform)) {
             normMetrics.forEach(function (m) {
               state.metrics = upsertById(state.metrics, m, "platform");
             });
           } else {
             state.metrics = normMetrics;
           }
-          state.dashboardLoaded = true;
         }
         var singleMetric = data.metric || data.account_metric ||
           ((data.platform && data.account_name !== undefined && data.followers !== undefined) ? data : null);
@@ -3859,9 +4085,10 @@
         var rawReplies = data.replies !== undefined ? data.replies : (data.reply_drafts !== undefined ? data.reply_drafts : data.recent_replies);
         if (rawReplies !== undefined) {
           var normReplies = normalizeList(rawReplies, "id");
-          if (info.toolName === "cs_get_platform_feed" && scopedPlatform) {
-            normReplies.forEach(function (r) {
-              state.replies = upsertById(state.replies, r, "id");
+          normReplies.forEach(hydrateReceiptFromFeedbackItem);
+          if (isPartialPlatformMerge || (info.toolName === "cs_get_platform_feed" && scopedPlatform)) {
+            state.replies = mergePlatformScopedList(state.replies, normReplies, scopedPlatform, "id", function (r) {
+              return (r && r.comment && r.comment.platform) || (r && r.platform) || "";
             });
           } else {
             state.replies = normReplies;
@@ -3873,6 +4100,7 @@
           ((data.comment && typeof data.comment === "object" && data.priority && data.status) ? data : null);
         if (singleReply && typeof singleReply === "object" && singleReply.id) {
           state.replies = upsertById(state.replies, singleReply, "id");
+          hydrateReceiptFromFeedbackItem(singleReply);
           var srCid = (singleReply.comment && singleReply.comment.id) ? String(singleReply.comment.id) : "";
           if (singleReply.status) {
             state.curated_feedback = state.curated_feedback.map(function (cf) {
@@ -3884,7 +4112,7 @@
               return cf;
             });
           }
-          if ((info.toolName === "cs_decide_reply" || info.toolName === "cs_send_direct_reply") && data.success !== false) {
+          if ((info.toolName === "cs_decide_reply" || info.toolName === "cs_send_direct_reply") && data.success !== false && (!data.dispatch_result || data.dispatch_result.success !== false)) {
             delete state.replyEdits[singleReply.id];
             if (srCid) delete state.replyEdits[srCid];
           }
@@ -3894,15 +4122,20 @@
         var rawPostActs = data.post_activities !== undefined ? data.post_activities : data.activities;
         if (rawPostActs !== undefined) {
           var incomingActs = normalizePostActivitiesList(rawPostActs, scopedPlatform);
-          if (info.toolName === "cs_get_platform_feed" && scopedPlatform) {
-            var otherPlatActs = state.post_activities.filter(function (a) { return Boolean(a && a.platform !== scopedPlatform); });
-            state.post_activities = incomingActs.concat(otherPlatActs);
+          if (isPartialPlatformMerge || (info.toolName === "cs_get_platform_feed" && scopedPlatform)) {
+            state.post_activities = mergePlatformScopedList(state.post_activities, incomingActs, scopedPlatform, "id", function (a) {
+              return (a && a.platform) || "";
+            });
           } else {
             state.post_activities = incomingActs;
           }
         }
 
-        // 6c. AI High-Value Curated Feedback (curated_feedback from dashboard, live sync, or cs_curate_valuable_feedback)
+        // 6c. AI High-Value Curated Feedback & Persisted Direct Reply Receipts
+        if (Array.isArray(data.direct_reply_history)) {
+          data.direct_reply_history.forEach(hydrateReceiptFromFeedbackItem);
+        }
+
         var rawCurated = data.curated_feedback !== undefined
           ? data.curated_feedback
           : (data.curated_items !== undefined
@@ -3913,10 +4146,15 @@
                 ? data.feedback
                 : (info.toolName === "cs_curate_valuable_feedback" && Array.isArray(data.items) ? data.items : undefined))));
         if (rawCurated !== undefined) {
+          if (Array.isArray(rawCurated) || typeof rawCurated === "object") {
+            state.curatedFeedbackLoaded = true;
+          }
           var incomingCurated = normalizeCuratedFeedbackList(rawCurated, scopedPlatform);
-          if ((info.toolName === "cs_get_platform_feed" || info.toolName === "cs_curate_valuable_feedback") && scopedPlatform) {
-            var otherCurated = state.curated_feedback.filter(function (c) { return Boolean(c && c.platform !== scopedPlatform); });
-            state.curated_feedback = incomingCurated.concat(otherCurated);
+          incomingCurated.forEach(hydrateReceiptFromFeedbackItem);
+          if (isPartialPlatformMerge || ((info.toolName === "cs_get_platform_feed" || info.toolName === "cs_curate_valuable_feedback") && scopedPlatform)) {
+            state.curated_feedback = mergePlatformScopedList(state.curated_feedback, incomingCurated, scopedPlatform, "id", function (c) {
+              return (c && c.platform) || "";
+            });
           } else {
             state.curated_feedback = incomingCurated;
           }
@@ -3942,13 +4180,19 @@
           });
         }
 
-        // 6e. Direct Reply Outcome (cs_send_direct_reply — strictly guarded on data.success !== false)
-        if (data.success !== false && (info.toolName === "cs_send_direct_reply" || (data.reply_text !== undefined && (data.reply_id || data.comment_id)))) {
-          var drReplyId = String(data.reply_id || (singleReply && singleReply.id) || "");
-          var drCommentId = String(data.comment_id || (singleReply && singleReply.comment && singleReply.comment.id) || "");
-          var drPlat = String(data.platform || (singleReply && singleReply.comment && singleReply.comment.platform) || "zhihu");
-          var drText = String(data.reply_text || (singleReply && singleReply.suggested_reply) || "");
+        // 6e. Direct Reply Outcome (cs_send_direct_reply — unwrapping nested dispatch_result & guarded on data.success !== false)
+        var dr = (data.dispatch_result && typeof data.dispatch_result === "object") ? data.dispatch_result : data;
+        if (
+          data.success !== false &&
+          (!data.dispatch_result || data.dispatch_result.success !== false) &&
+          (info.toolName === "cs_send_direct_reply" || Boolean(data.dispatch_result && typeof data.dispatch_result === "object") || (data.reply_text !== undefined && (data.reply_id || data.comment_id)))
+        ) {
+          var drReplyId = String(data.reply_id || dr.reply_id || (singleReply && singleReply.id) || (info.toolArgs && info.toolArgs.reply_id) || "");
+          var drCommentId = String(data.comment_id || dr.comment_id || (singleReply && singleReply.comment && singleReply.comment.id) || (info.toolArgs && info.toolArgs.comment_id) || "");
+          var drPlat = String(data.platform || dr.platform || (singleReply && singleReply.comment && singleReply.comment.platform) || (info.toolArgs && info.toolArgs.platform) || "zhihu");
+          var drText = String(((singleReply && singleReply.suggested_reply) || dr.reply_text || data.reply_text || (info.toolArgs && info.toolArgs.reply_text) || "")).trim();
           var drStatus = String(data.status || (singleReply && singleReply.status) || "approved_sent");
+          var drMode = String(dr.mode || dr.dispatch_mode || data.dispatch_mode || data.connector_mode || "");
 
           state.replies = state.replies.map(function (r) {
             if (!r) return r;
@@ -3969,7 +4213,9 @@
             if ((drReplyId && cfRid === drReplyId) || (drCommentId && cfCid === drCommentId)) {
               return Object.assign({}, cf, {
                 status: drStatus === "sent" || drStatus === "direct_sent" ? "approved_sent" : drStatus,
-                sent_reply_text: drText
+                sent_reply_text: drText,
+                replied_text: drText,
+                dispatch_mode: drMode || cf.dispatch_mode
               });
             }
             return cf;
@@ -3983,17 +4229,23 @@
             if (drCommentId) delete state.replyEdits["cur:" + drCommentId];
 
             var prevReceipt = state.directReplyReceipts[receiptKey] || {};
-            var studioLink = (isSafeHttpUrl(data.studio_url) ? data.studio_url : "") ||
+            var studioLink = (isSafeHttpUrl(dr.studio_url) ? dr.studio_url : "") ||
+              (isSafeHttpUrl(dr.destination) ? dr.destination : "") ||
+              (isSafeHttpUrl(data.studio_url) ? data.studio_url : "") ||
               (isSafeHttpUrl(data.destination) ? data.destination : "") ||
               prevReceipt.studio_url ||
               getPlatformStudioUrl(drPlat);
+            var resolvedDrMode = drMode || prevReceipt.dispatch_mode || resolveEffectiveConnectorMode(drPlat, null, getMetricForPlatform(drPlat));
+            var resolvedDrTs = String(dr.replied_at || dr.timestamp || data.timestamp || prevReceipt.timestamp || new Date().toISOString());
             state.directReplyReceipts[receiptKey] = Object.assign({}, prevReceipt, {
               sent: true,
               reply_text: drText || prevReceipt.reply_text || "",
-              dispatch_mode: data.dispatch_mode || data.connector_mode || prevReceipt.dispatch_mode || resolveEffectiveConnectorMode(drPlat, null, getMetricForPlatform(drPlat)),
+              replied_text: drText || prevReceipt.reply_text || "",
+              dispatch_mode: resolvedDrMode,
               studio_url: studioLink,
-              message: data.message || prevReceipt.message || "已直接回复",
-              timestamp: data.timestamp || new Date().toISOString()
+              message: dr.message || data.message || prevReceipt.message || "已直接回复",
+              replied_at: String(dr.replied_at || prevReceipt.replied_at || resolvedDrTs),
+              timestamp: resolvedDrTs
             });
           }
         }
@@ -4010,8 +4262,7 @@
           delete state.personaEdits[singlePersona.platform];
         }
 
-        // 8. PlatformSpec & External MCP Bridges
-        var rawSpecs = data.platform_specs !== undefined ? data.platform_specs : data.specs;
+        // 8. PlatformSpec & External MCP Bridges (index Array<ExternalMCPBridgeConfig> by b.platform!)
         if (rawSpecs !== undefined) {
           state.platformSpecs = normalizeList(rawSpecs, "id");
         }
@@ -4022,18 +4273,37 @@
           state.platformSpecs = upsertById(state.platformSpecs, singleSpec, "id");
         }
 
-        if (data.bridges && typeof data.bridges === "object") {
-          state.bridges = Object.assign({}, state.bridges, data.bridges);
+        if (Array.isArray(data.bridges)) {
+          var indexedBridges = {};
+          data.bridges.forEach(function (b) {
+            if (b && typeof b === "object" && b.platform) {
+              indexedBridges[String(b.platform)] = b;
+            }
+          });
+          state.bridges = indexedBridges;
+        } else if (data.bridges && typeof data.bridges === "object") {
+          var mergedBridges = Object.assign({}, state.bridges);
+          Object.entries(data.bridges).forEach(function (pair) {
+            var k = pair[0];
+            var v = pair[1];
+            if (v && typeof v === "object") {
+              var bPlat = String(v.platform || k);
+              if (bPlat && !/^\d+$/.test(bPlat)) {
+                mergedBridges[bPlat] = v;
+              }
+            }
+          });
+          state.bridges = mergedBridges;
         }
         var singleBridge = data.bridge ||
           ((info.toolName === "cs_register_mcp_bridge" && data.platform && data.server_name) ? data : null);
         if (singleBridge && typeof singleBridge === "object" && singleBridge.platform) {
           var bCopy = {};
-          bCopy[singleBridge.platform] = singleBridge;
+          bCopy[String(singleBridge.platform)] = singleBridge;
           state.bridges = Object.assign({}, state.bridges, bCopy);
         }
 
-        // 9. Provider Status & Budget Threshold
+        // 9. Provider Status (auto-sync allow_live_api default unless manually toggled) & Budget Threshold
         if (data.provider_status && typeof data.provider_status === "object") {
           var cleanStatus = {};
           Object.entries(data.provider_status).forEach(function (pair) {
@@ -4043,7 +4313,13 @@
               ? v
               : Boolean(v && (v.configured || v.available || v.connected || v.ready));
           });
-          state.providerStatus = Object.assign({ local_deterministic: true }, cleanStatus);
+          state.providerStatus = Object.assign(
+            { gemini: false, openai: false, deepseek: false, openai_compat: false, local_deterministic: true },
+            cleanStatus
+          );
+          if (!state.allowLiveApiTouched) {
+            state.allowLiveApi = hasAnyLiveCloudProvider(state.providerStatus);
+          }
         }
 
         if (typeof data.budget_threshold_usd === "number" && !Array.isArray(data.items)) {
@@ -4074,9 +4350,17 @@
           }
         }
 
-        // Switch to Showcase only when adaptation actually produced artifacts (not blocked by budget approval gate)
-        var blockedByApproval = Boolean(data.requires_user_approval && adaptedCount === 0);
-        if (info.toolName === "cs_adapt_content" && adaptedCount > 0 && !blockedByApproval) {
+        // Honor initial_tab from open_content_space(tab=...) or switch to Showcase after non-gated adaptation
+        var requestedInitialTab = (!info.isBackgroundAuto && typeof data.initial_tab === "string")
+          ? resolveInitialTabName(data.initial_tab)
+          : "";
+        var blockedByApproval = Boolean(isApprovalGated && adaptedCount === 0);
+        if (requestedInitialTab) {
+          if (requestedInitialTab === "analytics") {
+            state.analyticsViewMode = "overview";
+          }
+          switchTab(requestedInitialTab);
+        } else if (info.toolName === "cs_adapt_content" && adaptedCount > 0 && !blockedByApproval) {
           switchTab("showcase");
         } else {
           renderAll({ isBackgroundAuto: Boolean(info.isBackgroundAuto) });
@@ -4094,13 +4378,20 @@
 
       function resolveEffectiveConnectorMode(platformId, art, metric) {
         var spec = getSpecForPlatform(platformId);
-        var hasMcpBridge = Boolean((spec && spec.external_mcp_server) || (state.bridges && state.bridges[platformId]));
-        if (art && art.connector_mode && (!hasMcpBridge || art.connector_mode === "external_mcp" || art.publish_status === "published")) {
+        var bridge = state.bridges && state.bridges[platformId];
+        var bridgeDisabled = Boolean(bridge && bridge.enabled === false);
+        var hasMcpBridge = bridge
+          ? Boolean(bridge.enabled !== false && (bridge.server_name || (spec && spec.external_mcp_server)))
+          : Boolean(spec && spec.external_mcp_server);
+        var artMcpStale = Boolean(bridgeDisabled && art && art.connector_mode === "external_mcp" && art.publish_status !== "published");
+        if (art && art.connector_mode && !artMcpStale && (!hasMcpBridge || art.connector_mode === "external_mcp" || art.publish_status === "published")) {
           return art.connector_mode;
         }
         if (hasMcpBridge) return "external_mcp";
-        if (art && art.connector_mode) return art.connector_mode;
-        if (metric && metric.connector_mode) return metric.connector_mode;
+        if (art && art.connector_mode && !artMcpStale) return art.connector_mode;
+        if (metric && metric.connector_mode && !(bridgeDisabled && metric.connector_mode === "external_mcp")) {
+          return metric.connector_mode;
+        }
         if (spec && spec.default_connector_mode) return spec.default_connector_mode;
         return "export_bundle";
       }
@@ -4173,12 +4464,18 @@
         if (artBadge) artBadge.textContent = String(state.artifacts.length);
 
         var unified = buildUnifiedFeedbackItems();
+        var minScoreThreshold = Number(state.inboxMinScore !== undefined ? state.inboxMinScore : state.minValueScore) || 75;
         var badgeCount = 0;
         if (unified.length > 0) {
           badgeCount = unified.filter(function (item) {
             var isSent = Boolean((item.receipt && item.receipt.sent) || item.status === "approved_sent" || item.status === "auto_sent");
-            if (isSent || item.status === "ignored") return false;
-            return item.value_score >= state.minValueScore || item.priority === "critical_alert" || item.priority === "high_value";
+            if (isSent || item.status === "ignored" || item.priority === "low_noise") return false;
+            if (item.priority === "critical_alert") return true;
+            if (item.is_excluded_from_curated) return false;
+            if (state.curatedFeedbackLoaded) {
+              return Boolean(item.is_curated && item.value_score >= minScoreThreshold) || item.priority === "high_value";
+            }
+            return item.value_score >= minScoreThreshold || item.priority === "high_value";
           }).length;
         } else {
           badgeCount = state.metrics.reduce(function (s, m) { return s + Number((m && m.pending_replies_count) || 0); }, 0);
@@ -4197,29 +4494,74 @@
             if (typeof ev === "string") {
               return {
                 id: "ev_str_" + idx,
-                platform: "zhihu",
+                platform: "multi",
                 kind: "activity",
+                priority: "",
+                summary: ev,
                 title: ev,
                 detail: "",
+                likes_delta: 0,
+                views_delta: 0,
                 delta_text: "",
                 timestamp: state.sync_status.last_synced_at || ""
               };
             }
-            var pid = String(ev.platform || "zhihu");
+            var pid = String(ev.platform || "zhihu").trim().toLowerCase() || "zhihu";
             var kind = String(ev.event_type || ev.kind || ev.type || (ev.likes_delta ? "likes" : "comment"));
-            var likesD = Number(ev.likes_delta || ev.delta_likes || (kind === "like" || kind === "likes" ? (ev.delta || ev.count || 0) : 0));
+            var priority = String(ev.priority || "");
+            var summaryStr = String(ev.summary || "").trim();
+            var isEngagementKind = (kind === "engagement_delta" || kind === "likes" || kind === "like");
+
+            var rawLikes = ev.likes_delta !== undefined ? ev.likes_delta
+              : (ev.new_likes_delta !== undefined ? ev.new_likes_delta
+                : (ev.delta_likes !== undefined ? ev.delta_likes
+                  : (isEngagementKind ? (ev.delta || ev.count || 0) : 0)));
+            var rawViews = ev.views_delta !== undefined ? ev.views_delta
+              : (ev.new_views_delta !== undefined ? ev.new_views_delta
+                : (ev.delta_views !== undefined ? ev.delta_views : 0));
+            var likesD = Number(rawLikes || 0);
+            var viewsD = Number(rawViews || 0);
             var cmtsD = Number(ev.comments_delta || ev.delta_comments || 0);
+
+            if (isEngagementKind && summaryStr) {
+              if (!likesD) {
+                var lm = /点赞\s*\+(\d+)/.exec(summaryStr);
+                if (lm) likesD = Number(lm[1] || 0);
+              }
+              if (!viewsD) {
+                var vm = /(?:阅读\/播放|阅读|播放)\s*\+(\d+)/.exec(summaryStr);
+                if (vm) viewsD = Number(vm[1] || 0);
+              }
+            }
+
             var deltaParts = [];
             if (likesD > 0) deltaParts.push("+" + formatCompactNum(likesD) + " 赞");
+            if (viewsD > 0) deltaParts.push("+" + formatCompactNum(viewsD) + " 阅");
             if (cmtsD > 0) deltaParts.push("+" + formatCompactNum(cmtsD) + " 评");
             if (!deltaParts.length && ev.delta_text) deltaParts.push(String(ev.delta_text));
+            if (!deltaParts.length && priority === "critical_alert") deltaParts.push("高优预警");
+
+            var pLabel = getPlatformMeta(pid).name;
+            var titleText = String(ev.post_title || ev.title || summaryStr || ev.message || (pLabel + " 实时互动更新"));
+            var detailText = String(
+              ev.content ||
+              ev.comment_preview ||
+              ev.detail ||
+              ((ev.post_title || ev.title) && summaryStr ? summaryStr : "") ||
+              (ev.author_name ? (ev.author_name + " 参与了互动") : "")
+            );
+
             return {
               id: String(ev.id || ("ev_" + idx)),
               platform: pid,
               kind: kind,
-              title: String(ev.post_title || ev.title || ev.summary || ev.message || (getPlatformMeta(pid).name + " 实时互动更新")),
-              detail: String(ev.content || ev.comment_preview || ev.detail || (ev.author_name ? (ev.author_name + " 参与了互动") : "")),
+              priority: priority,
+              summary: summaryStr,
+              title: titleText,
+              detail: detailText,
               author: String(ev.author_name || ev.author || ""),
+              likes_delta: likesD,
+              views_delta: viewsD,
               delta_text: deltaParts.join(" · "),
               timestamp: String(ev.timestamp || ev.created_at || state.sync_status.last_synced_at || "")
             };
@@ -4231,29 +4573,42 @@
         state.replies.slice(0, 6).forEach(function (r, idx) {
           if (!r || !r.comment) return;
           var c = r.comment;
+          var isCrit = r.priority === "critical_alert";
           fallbackEvents.push({
             id: "syn_cmt_" + (r.id || idx),
             platform: String(c.platform || "zhihu"),
-            kind: r.priority === "critical_alert" ? "alert" : "comment",
+            kind: isCrit ? "alert" : "comment",
+            priority: String(r.priority || ""),
+            summary: "",
             title: String(c.post_title || (getPlatformMeta(c.platform).name + " 最新评论")),
             detail: (c.author_name ? (c.author_name + ": ") : "") + String(c.content || "").slice(0, 64),
             author: String(c.author_name || ""),
-            delta_text: r.priority === "critical_alert" ? "高优预警" : "新评论",
+            likes_delta: 0,
+            views_delta: 0,
+            delta_text: isCrit ? "高优预警" : "新评论",
             timestamp: String(c.created_at || r.created_at || "")
           });
         });
         state.post_activities.slice(0, 4).forEach(function (act, idx) {
           if (!act) return;
           var lDelta = Number(act.likes_delta || act.recent_likes_delta || 0);
-          if (lDelta > 0) {
+          var vDelta = Number(act.views_delta || act.recent_views_delta || 0);
+          if (lDelta > 0 || vDelta > 0) {
+            var dParts = [];
+            if (lDelta > 0) dParts.push("+" + formatCompactNum(lDelta) + " 赞");
+            if (vDelta > 0) dParts.push("+" + formatCompactNum(vDelta) + " 阅");
             fallbackEvents.push({
               id: "syn_act_" + (act.id || idx),
               platform: String(act.platform || "zhihu"),
               kind: "likes",
+              priority: "",
+              summary: "实时赞同与互动热度上升",
               title: String(act.title || act.post_title || "近期发布内容"),
               detail: "实时赞同与互动热度上升",
               author: "",
-              delta_text: "+" + formatCompactNum(lDelta) + " 赞",
+              likes_delta: lDelta,
+              views_delta: vDelta,
+              delta_text: dParts.join(" · "),
               timestamp: String(act.updated_at || "")
             });
           }
@@ -4280,11 +4635,19 @@
           : '<div class="live-events-list">' +
               events.map(function (ev) {
                 var pMeta = getPlatformMeta(ev.platform);
-                var icon = ev.kind === "likes" || ev.kind === "like" ? "👍" : (ev.kind === "alert" ? "🚨" : "💬");
-                var targetMode = (ev.kind === "likes" || ev.kind === "like") ? "hub" : "inbox";
+                var isLikesEv = (ev.kind === "engagement_delta" || ev.kind === "likes" || ev.kind === "like");
+                var isAlertEv = (ev.priority === "critical_alert" || ev.kind === "alert");
+                var isMultiPlat = (ev.platform === "multi" || ev.platform === "all" || !PLATFORM_IDS.includes(ev.platform));
+                var icon = isAlertEv
+                  ? "🚨"
+                  : (ev.kind === "engagement_delta" ? "🔥" : (isLikesEv ? "👍" : (ev.kind === "seed_initialized" ? "✦" : "💬")));
+                var targetMode = (isLikesEv || ev.kind === "seed_initialized")
+                  ? (isMultiPlat ? "analytics" : "hub")
+                  : "inbox";
+                var deltaCls = isAlertEv ? "pill-danger" : "pill-success";
                 var rel = ev.timestamp ? formatRelativeTimeAgo(0, ev.timestamp) : "刚刚";
                 return (
-                  '<button type="button" class="live-event-row" data-action="jump-live-event" data-platform="' + escapeAttr(ev.platform) + '" data-dest="' + escapeAttr(targetMode) + '">' +
+                  '<button type="button" class="live-event-row" data-action="jump-live-event" data-platform="' + escapeAttr(ev.platform) + '" data-dest="' + escapeAttr(targetMode) + '" data-priority="' + escapeAttr(ev.priority || "") + '">' +
                     '<div style="min-width:0;flex:1;">' +
                       '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px;">' +
                         '<span style="font-size:12px;">' + icon + "</span>" +
@@ -4294,7 +4657,7 @@
                       (ev.detail ? '<div style="font-size:11.5px;color:var(--color-text-secondary);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;">' + escapeHtml(ev.detail) + "</div>" : "") +
                     "</div>" +
                     '<div style="text-align:right;flex-shrink:0;">' +
-                      (ev.delta_text ? '<div class="pill pill-success mono" style="padding:1px 6px;font-size:10.5px;">' + escapeHtml(ev.delta_text) + "</div>" : "") +
+                      (ev.delta_text ? '<div class="pill ' + deltaCls + ' mono" style="padding:1px 6px;font-size:10.5px;">' + escapeHtml(ev.delta_text) + "</div>" : "") +
                       '<div class="mono" style="font-size:10.5px;color:var(--color-text-muted);margin-top:3px;">' + escapeHtml(rel) + "</div>" +
                     "</div>" +
                   "</button>"
@@ -4377,17 +4740,21 @@
           if (!opts.silent) {
             var syncObj = (res && res.sync_status && typeof res.sync_status === "object") ? res.sync_status : (res || {});
             var deltaObj = (res && (res.deltas || res.delta) && typeof (res.deltas || res.delta) === "object") ? (res.deltas || res.delta) : {};
-            var rawLikesDelta = syncObj.likes_delta !== undefined ? syncObj.likes_delta
-              : (syncObj.total_likes_delta !== undefined ? syncObj.total_likes_delta
-                : (syncObj.new_likes_count !== undefined ? syncObj.new_likes_count
-                  : (deltaObj.likes_delta !== undefined ? deltaObj.likes_delta
-                    : (res && res.likes_delta !== undefined ? res.likes_delta : (res && res.total_likes_delta)))));
-            var rawCmtsDelta = syncObj.new_comments_count !== undefined ? syncObj.new_comments_count
-              : (syncObj.comments_delta !== undefined ? syncObj.comments_delta
-                : (syncObj.total_comments_delta !== undefined ? syncObj.total_comments_delta
-                  : (Array.isArray(syncObj.new_comments) ? syncObj.new_comments.length
-                    : (deltaObj.comments_delta !== undefined ? deltaObj.comments_delta
-                      : (res && res.new_comments_count !== undefined ? res.new_comments_count
+            var rawLikesDelta = (res && res.new_likes_delta !== undefined) ? res.new_likes_delta
+              : (syncObj.new_likes_delta !== undefined ? syncObj.new_likes_delta
+                : (syncObj.likes_delta !== undefined ? syncObj.likes_delta
+                  : (syncObj.total_likes_delta !== undefined ? syncObj.total_likes_delta
+                    : (syncObj.new_likes_count !== undefined ? syncObj.new_likes_count
+                      : (deltaObj.likes_delta !== undefined ? deltaObj.likes_delta
+                        : (res && res.likes_delta !== undefined ? res.likes_delta : (res && res.total_likes_delta)))))));
+            var rawViewsDelta = (res && res.new_views_delta !== undefined) ? res.new_views_delta
+              : (syncObj.new_views_delta !== undefined ? syncObj.new_views_delta : deltaObj.views_delta);
+            var rawCmtsDelta = (res && res.new_comments_count !== undefined) ? res.new_comments_count
+              : (syncObj.new_comments_count !== undefined ? syncObj.new_comments_count
+                : (syncObj.comments_delta !== undefined ? syncObj.comments_delta
+                  : (syncObj.total_comments_delta !== undefined ? syncObj.total_comments_delta
+                    : (Array.isArray(syncObj.new_comments) ? syncObj.new_comments.length
+                      : (deltaObj.comments_delta !== undefined ? deltaObj.comments_delta
                         : (res && res.comments_delta !== undefined ? res.comments_delta
                           : (res && Array.isArray(res.new_comments) ? res.new_comments.length : undefined)))))));
 
@@ -4397,16 +4764,20 @@
             var likesDelta = rawLikesDelta !== undefined && rawLikesDelta !== null
               ? Number(rawLikesDelta)
               : Math.max(0, afterLikes - prevLikes);
+            var viewsDelta = rawViewsDelta !== undefined && rawViewsDelta !== null ? Number(rawViewsDelta) : 0;
             var cmtsDelta = rawCmtsDelta !== undefined && rawCmtsDelta !== null
               ? Number(rawCmtsDelta)
               : Math.max(0, state.replies.length - prevRepliesCount, afterMetricCmts - prevMetricCmts);
 
             if (!Number.isFinite(likesDelta)) likesDelta = 0;
+            if (!Number.isFinite(viewsDelta)) viewsDelta = 0;
             if (!Number.isFinite(cmtsDelta)) cmtsDelta = 0;
 
             var summaryMsg = (res && typeof res.summary === "string" && res.summary.trim())
               ? res.summary.trim()
-              : ("已同步最新动态：+" + formatCompactNum(likesDelta) + " 点赞 · +" + formatCompactNum(cmtsDelta) + " 条新评论");
+              : ("已同步最新动态：" +
+                (viewsDelta > 0 ? ("+" + formatCompactNum(viewsDelta) + " 阅读/播放 · ") : "") +
+                "+" + formatCompactNum(likesDelta) + " 点赞 · +" + formatCompactNum(cmtsDelta) + " 条新评论");
             showToast(summaryMsg);
           }
         } catch (err) {
@@ -4703,7 +5074,11 @@
               '<span class="pill ' + (validOk ? "pill-success" : "pill-warning") + '">' +
                 (validOk ? "✓ 合规通过" : ("⚠ 合规提示 (" + warnings.length + ")")) +
               "</span>" +
-              '<span class="pill" title="产物模态: ' + escapeAttr(art.modality || "") + '">' + escapeHtml(meta.modalityLabel) + "</span>" +
+              '<span class="pill" title="产物模态: ' + escapeAttr(art.modality || "") + '">' +
+                escapeHtml(art.modality === "video_short"
+                  ? (pid === "bilibili" ? "9:16 竖屏短视频 & 弹幕钩子" : "9:16 Shorts 竖屏 + Chapters")
+                  : meta.modalityLabel) +
+              "</span>" +
               '<span class="pill">状态: ' + escapeHtml(art.publish_status || "draft") + "</span>" +
               (art.model_used ? '<span class="pill mono">' + escapeHtml(art.model_used) + "</span>" : "") +
               (hasCost ? '<span class="pill mono">' + formatUsd(art.actual_cost_usd) + "</span>" : "") +
@@ -4994,6 +5369,16 @@
         );
       }
 
+      function isVerticalVideoArtifact(art, videoAsset, coverAsset) {
+        if (art && art.modality === "video_short") return true;
+        var vMeta = (videoAsset && videoAsset.metadata && typeof videoAsset.metadata === "object") ? videoAsset.metadata : {};
+        var cMeta = (coverAsset && coverAsset.metadata && typeof coverAsset.metadata === "object") ? coverAsset.metadata : {};
+        if (vMeta.aspect_ratio === "9:16" || cMeta.aspect_ratio === "9:16") return true;
+        if (videoAsset && Number(videoAsset.height || 0) > Number(videoAsset.width || 0)) return true;
+        if (!videoAsset && coverAsset && Number(coverAsset.height || 0) > Number(coverAsset.width || 0)) return true;
+        return false;
+      }
+
       function renderCinemaVideoCard(pid, art, ir, metric) {
         var isBili = pid === "bilibili";
         var assetList = asArray(art.assets);
@@ -5001,6 +5386,15 @@
         var coverAsset = assetList.find(function (a) { return Boolean(a && a.kind === "image"); });
         var videoUrl = resolveAssetUrl(videoAsset);
         var coverUrl = resolveAssetUrl(coverAsset);
+        var videoPreviewDataUrl = (videoAsset && videoAsset.metadata && isSafeImageDataUrl(videoAsset.metadata.preview_data_url))
+          ? String(videoAsset.metadata.preview_data_url).trim()
+          : "";
+        if (!coverUrl && videoPreviewDataUrl) {
+          coverUrl = videoPreviewDataUrl;
+        }
+        var posterUrl = coverUrl || videoPreviewDataUrl;
+        var isVert = isVerticalVideoArtifact(art, videoAsset, coverAsset);
+        var ratioLabel = isVert ? "9:16" : "16:9";
         var irSecs = asArray(ir && ir.sections);
         var durSec = (videoAsset && videoAsset.duration_seconds) ||
           (irSecs.length ? irSecs.reduce(function (s, x) { return s + Number((x && x.estimated_seconds) || 15); }, 0) : 120);
@@ -5009,15 +5403,17 @@
         var stageInner = "";
         if (videoUrl) {
           stageInner = '<video id="' + escapeAttr(vidElemId) + '" controls preload="metadata"' +
-            (coverUrl ? ' poster="' + escapeAttr(coverUrl) + '"' : "") +
+            (posterUrl ? ' poster="' + escapeAttr(posterUrl) + '"' : "") +
             ' src="' + escapeAttr(videoUrl) + '"></video>';
         } else {
           stageInner =
-            (coverUrl ? '<img src="' + escapeAttr(coverUrl) + '" alt="16:9 视频封面" />' : "") +
+            (coverUrl ? '<img src="' + escapeAttr(coverUrl) + '" alt="' + ratioLabel + ' 视频封面" />' : "") +
             '<div class="cinema-overlay">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
                 '<span class="pill" style="background:' + (isBili ? "#fb7299" : "#ef4444") + ';color:#fff;border:none;">' +
-                  (isBili ? "Bilibili 16:9 高清分镜预览" : "YouTube 16:9 HD Preview") +
+                  (isBili
+                    ? (isVert ? "Bilibili 9:16 竖屏短视频预览" : "Bilibili 16:9 高清分镜预览")
+                    : (isVert ? "YouTube 9:16 Shorts Preview" : "YouTube 16:9 HD Preview")) +
                 "</span>" +
                 (isBili ? '<span class="cinema-danmaku-hint" style="font-size:11.5px;opacity:0.82;">弹幕预热：前方高能 · 建议三连收藏</span>' : "") +
               "</div>" +
@@ -5031,8 +5427,8 @@
         }
 
         return (
-          '<div class="cinema-card">' +
-            '<div class="cinema-stage">' + stageInner + "</div>" +
+          '<div class="cinema-card' + (isVert ? " is-vertical" : "") + '">' +
+            '<div class="cinema-stage' + (isVert ? " is-vertical" : "") + '">' + stageInner + "</div>" +
             (art.subtitle_or_hook
               ? '<div class="danmaku-hook-box" style="border-left-color:' + (isBili ? "#fb7299" : "#ef4444") + '">' +
                   "<strong>" + (isBili ? "🎯 置顶弹幕 / 互动三连钩子：" : "🎯 Opening Retention Hook：") + "</strong> " +
@@ -5158,6 +5554,20 @@
         return chars + " 字 · " + Math.max(1, segs.length) + " 节 · 预计阅读 " + Math.max(1, Math.round(chars / 320)) + " 分钟";
       }
 
+      function resolveEffectiveVideoAspect(modality) {
+        if (state.videoAspectRatio === "9:16" || state.videoAspectRatio === "16:9") {
+          return state.videoAspectRatio;
+        }
+        return modality === "video_short" ? "9:16" : "16:9";
+      }
+
+      function resolveVideoAspectArgForComposer(sourceModality) {
+        if (state.videoAspectRatio === "9:16" || state.videoAspectRatio === "16:9") {
+          return state.videoAspectRatio;
+        }
+        return sourceModality === "video_short" ? "9:16" : "auto";
+      }
+
       function syncComposerModalityUi() {
         var modEl = document.getElementById("comp-modality");
         var titleEl = document.getElementById("comp-title");
@@ -5169,11 +5579,17 @@
         var previewWrap = document.getElementById("comp-preview-wrap");
         var editBtn = document.getElementById("comp-mode-edit-btn");
         var prevBtn = document.getElementById("comp-mode-preview-btn");
+        var aspectReadoutEl = document.getElementById("comp-aspect-readout");
 
         var modality = (modEl && modEl.value) || "article_markdown";
         var tpl = MODALITY_TEMPLATES[modality] || MODALITY_TEMPLATES.article_markdown;
         if (labelEl) labelEl.textContent = tpl.label;
         if (bodyEl) bodyEl.setAttribute("placeholder", tpl.placeholder);
+
+        var effAspect = resolveEffectiveVideoAspect(modality);
+        if (aspectReadoutEl) {
+          aspectReadoutEl.textContent = "当前生效: " + (effAspect === "9:16" ? "9:16 竖屏" : "16:9 横屏");
+        }
 
         var statsStr = computeModalityStatsText(bodyEl ? bodyEl.value : "", titleEl ? titleEl.value : "", modality);
         if (statEl) statEl.textContent = statsStr;
@@ -5317,6 +5733,22 @@
           }).join("");
         }
 
+        var aspectWrap = document.getElementById("comp-video-aspect");
+        if (aspectWrap) {
+          var aspectOpts = [
+            { id: "auto", label: "智能随源稿 (Auto)" },
+            { id: "16:9", label: "16:9 横屏" },
+            { id: "9:16", label: "9:16 竖屏" }
+          ];
+          aspectWrap.innerHTML =
+            '<div class="segmented" style="width:100%;" role="group" aria-label="视频画幅比例选择">' +
+              aspectOpts.map(function (opt) {
+                var isAct = state.videoAspectRatio === opt.id;
+                return '<button type="button" class="seg-btn' + (isAct ? " active" : "") + '" style="flex:1;" data-action="select-video-aspect" data-aspect="' + escapeAttr(opt.id) + '">' + escapeHtml(opt.label) + "</button>";
+              }).join("") +
+            "</div>";
+        }
+
         syncComposerModalityUi();
         renderEstimatePanel();
       }
@@ -5375,6 +5807,20 @@
             "</div>"
           : "";
 
+        var cloudReady = hasAnyLiveCloudProvider(state.providerStatus);
+        var liveApiToggleHtml =
+          '<div style="margin:10px 0 6px;padding:9px 11px;border-radius:8px;background:var(--color-background-secondary);border:1px solid var(--color-border-primary);font-size:12px;">' +
+            '<label style="display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;flex-wrap:wrap;">' +
+              '<span style="display:inline-flex;align-items:center;gap:7px;font-weight:600;">' +
+                '<input type="checkbox" id="allow-live-api-cb" data-action="toggle-allow-live-api"' + (state.allowLiveApi ? " checked" : "") + " />" +
+                "<span>☁️ 调用实时云端模型改写 (allow_live_api)</span>" +
+              "</span>" +
+              '<span class="pill ' + (cloudReady ? "pill-success" : "") + '" style="font-size:10.5px;">' +
+                (cloudReady ? "云端模型就绪" : "离线确定性兜底") +
+              "</span>" +
+            "</label>" +
+          "</div>";
+
         panel.innerHTML =
           '<div class="card-header">' +
             "<div>" +
@@ -5394,6 +5840,7 @@
                 '<div>档位: <span class="mono">' + escapeHtml(state.videoTier) + "</span></div>" +
               "</div>" +
             "</div>" +
+            liveApiToggleHtml +
             breakdownHtml +
             approvalGateHtml +
             '<button type="button" class="btn btn-brand btn-wrap-mobile" style="width:100%;margin-top:10px;padding:9px 14px;font-weight:600;" data-action="run-adapt"' + (disableAdapt ? " disabled" : "") + ">" +
@@ -5403,6 +5850,20 @@
       }
 
       /* ---------------- Unified Feedback Scoring, Post Activities & Direct Reply Helpers ---------------- */
+      function isExcludedFromCuratedFeedback(reasonRaw, priorityRaw) {
+        var p = String(priorityRaw || "").trim().toLowerCase();
+        if (p === "low_noise") return true;
+        var r = String(reasonRaw || "").trim().toLowerCase();
+        if (!r) return false;
+        if (/^(?:security_prompt_injection|security_url_or_phishing_risk|security_phishing|spam|leadgen|low_noise)/.test(r)) {
+          return true;
+        }
+        if (/base=(?:security_prompt_injection|security_url_or_phishing_risk|security_phishing|spam|leadgen|low_noise)/.test(r)) {
+          return true;
+        }
+        return false;
+      }
+
       function deriveFeedbackValueMeta(rawItem) {
         var cmt = (rawItem && rawItem.comment && typeof rawItem.comment === "object") ? rawItem.comment : {};
         var content = String(cmt.content || rawItem.comment_text || rawItem.content || "");
@@ -5411,9 +5872,39 @@
         var likes = Number((cmt.likes !== undefined ? cmt.likes : rawItem.likes) || 0);
         var riskScore = Number(rawItem.risk_score || 0);
 
+        var isSecurityExclusion = /^(?:security_prompt_injection|security_url_or_phishing_risk|security_phishing)/i.test(reasonRaw) ||
+          /base=(?:security_prompt_injection|security_url_or_phishing_risk|security_phishing)/i.test(reasonRaw);
+        var isNoiseExclusion = !isSecurityExclusion && isExcludedFromCuratedFeedback(reasonRaw, priority);
+
         var rawScoreVal = rawItem.value_score;
         var hasExplicitScore = rawScoreVal !== undefined && rawScoreVal !== null && String(rawScoreVal).trim() !== "" && Number.isFinite(Number(rawScoreVal));
         var score = hasExplicitScore ? Math.max(0, Math.min(100, Math.round(Number(rawScoreVal)))) : 68;
+
+        if (isSecurityExclusion) {
+          var secScore = hasExplicitScore ? Math.min(score, 28) : 18;
+          return {
+            score: secScore,
+            icon: "🛡️",
+            categoryText: "安全拦截预警",
+            pillLabel: "🛡️ " + secScore + "分 · 安全拦截预警",
+            tierCls: "tier-top",
+            whyValuable: "检测到疑似提示词注入、可疑外链或钓鱼诱导风险，系统已自动从 AI 价值精选中剔除并转入高优预警复核。",
+            isExcluded: true
+          };
+        }
+
+        if (isNoiseExclusion) {
+          var noiseScore = hasExplicitScore ? Math.min(score, 35) : 22;
+          return {
+            score: noiseScore,
+            icon: "🧹",
+            categoryText: "低噪 / 营销过滤",
+            pillLabel: "🧹 " + noiseScore + "分 · 低噪过滤",
+            tierCls: "tier-good",
+            whyValuable: "属于短句打卡水评或疑似营销引流噪音，已由分诊引擎自动降噪过滤。",
+            isExcluded: true
+          };
+        }
 
         var isBiz = /business|合作|商务|赞助|投放|转载|授权|约稿|播客连线|collab|sponsor|partnership/i.test(content + " " + reasonRaw + " " + (rawItem.value_category || ""));
         var isTech = /[\?？]|请问|如何|怎么|为什么|代码|架构|复现|模型|成本|延迟|报错|Error|MCP|IR|TTS|API|why|how/i.test(content);
@@ -5425,7 +5916,6 @@
           else if (isRisk) score = 91;
           else if (priority === "high_value" || isTech) score = Math.min(96, 86 + Math.min(8, Math.floor(likes / 6)));
           else if (isSuggestion) score = Math.min(92, 83 + Math.min(7, Math.floor(likes / 8)));
-          else if (priority === "low_noise") score = 32;
           else score = Math.min(82, 64 + Math.min(14, Math.floor(likes / 5)));
         }
 
@@ -5484,7 +5974,8 @@
           } else if (isSuggestion) {
             whyValuable = "读者主动贡献选题与体验改进灵感，正向回应能显著激发核心订阅者的二创与追更粘性。";
           } else {
-            whyValuable = (reasonRaw && !/^[a-z0-9_:-]+$/i.test(reasonRaw))
+            var hasCleanChineseReason = Boolean(reasonRaw && /[\u4e00-\u9fff]/.test(reasonRaw) && !/^[a-z0-9_:-]+\s*:/i.test(reasonRaw));
+            whyValuable = hasCleanChineseReason
               ? reasonRaw
               : "高友善度真实读者共鸣反馈" + (likes > 0 ? ("（已获 " + likes + " 赞同）") : "") + "，适合保持平台人设温度互动。";
           }
@@ -5496,7 +5987,8 @@
           categoryText: categoryText,
           pillLabel: icon + " " + score + "分 · " + categoryText,
           tierCls: tierCls,
-          whyValuable: whyValuable
+          whyValuable: whyValuable,
+          isExcluded: false
         };
       }
 
@@ -5564,6 +6056,10 @@
             resolvedStatus = incomingStatus || prevStatus || "pending_review";
           }
 
+          var resolvedPriority = String(mergedRaw.priority || (existing && existing.priority) || "routine_safe");
+          var resolvedTriageReason = String(mergedRaw.triage_reason || (existing && existing.triage_reason) || "");
+          var excludedFromCurated = Boolean(valueMeta.isExcluded || isExcludedFromCuratedFeedback(resolvedTriageReason, resolvedPriority));
+
           var norm = {
             _raw: mergedRaw,
             card_key: cardKey,
@@ -5576,17 +6072,18 @@
             content: String(mergedCmt.content || mergedRaw.comment_text || mergedRaw.content || ""),
             likes: Number((mergedCmt.likes !== undefined ? mergedCmt.likes : mergedRaw.likes) || 0),
             created_at: String(mergedCmt.created_at || mergedRaw.created_at || ""),
-            priority: String(mergedRaw.priority || (existing && existing.priority) || "routine_safe"),
+            priority: resolvedPriority,
             sentiment_score: (mergedRaw.sentiment_score !== undefined && mergedRaw.sentiment_score !== null) ? Number(mergedRaw.sentiment_score) : 0.6,
             risk_score: (mergedRaw.risk_score !== undefined && mergedRaw.risk_score !== null) ? Number(mergedRaw.risk_score) : 0.0,
-            triage_reason: String(mergedRaw.triage_reason || (existing && existing.triage_reason) || ""),
+            triage_reason: resolvedTriageReason,
             should_notify_creator: Boolean(mergedRaw.should_notify_creator || (existing && existing.should_notify_creator)),
             suggested_reply: String(mergedRaw.suggested_reply || (existing && existing.suggested_reply) || ""),
             alternative_reply: String(mergedRaw.alternative_reply || (existing && existing.alternative_reply) || ""),
-            sent_reply_text: String((receipt && receipt.reply_text) || mergedRaw.sent_reply_text || mergedRaw.final_reply || mergedRaw.suggested_reply || ""),
+            sent_reply_text: String((receipt && receipt.reply_text) || mergedRaw.replied_text || mergedRaw.sent_reply_text || mergedRaw.final_reply || mergedRaw.suggested_reply || ""),
             status: resolvedStatus,
             model_used: String(mergedRaw.model_used || (existing && existing.model_used) || ""),
-            is_curated: Boolean(isFromCurated || (existing && existing.is_curated)),
+            is_excluded_from_curated: excludedFromCurated,
+            is_curated: !excludedFromCurated && Boolean(isFromCurated || (existing && existing.is_curated)),
             value_score: valueMeta.score,
             value_icon: valueMeta.icon,
             value_category: valueMeta.categoryText,
@@ -5724,18 +6221,16 @@
         var receiptBanner = "";
         if (isReplied) {
           var effMode = (receipt && receipt.dispatch_mode) || resolveEffectiveConnectorMode(item.platform, null, getMetricForPlatform(item.platform));
-          var connInfo = CONNECTOR_LABELS[effMode] || CONNECTOR_LABELS.export_bundle;
+          var modeMeta = classifyDirectReplyMode(effMode, item.platform);
           var studioUrl = (receipt && isSafeHttpUrl(receipt.studio_url)) ? receipt.studio_url : getPlatformStudioUrl(item.platform);
-          var modeNote = effMode === "official_api"
-            ? "API直连已投递"
-            : (effMode === "external_mcp" ? "外部MCP桥接已投递" : ("本地" + connInfo.text + " · 已备妥剪贴板文本"));
+          var modeNote = modeMeta.badgeText;
           var sentBody = (receipt && receipt.reply_text) || item.sent_reply_text || editEntry.text;
           receiptBanner =
             '<div class="direct-reply-receipt">' +
               '<div style="min-width:0;flex:1;">' +
                 '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
                   '<strong style="color:var(--color-success);">已直接回复 ✓</strong>' +
-                  '<span class="pill ' + connInfo.cls + '">' + escapeHtml(modeNote) + "</span>" +
+                  '<span class="pill ' + modeMeta.cls + '">' + escapeHtml(modeNote) + "</span>" +
                   (receipt && receipt.copied ? '<span class="pill">📋 已自动复制</span>' : "") +
                 "</div>" +
                 (sentBody ? '<div style="margin-top:4px;font-size:12px;color:var(--color-text-primary);word-break:break-word;">回复内容：' + escapeHtml(sentBody) + "</div>" : "") +
@@ -5828,9 +6323,11 @@
       }
 
       async function runCurateFeedback(silent) {
+        var minScoreVal = Number(state.inboxMinScore !== undefined ? state.inboxMinScore : state.minValueScore) || 75;
         var args = {
-          min_value_score: Number(state.minValueScore || 75),
-          limit: 20
+          min_value_score: minScoreVal,
+          limit: 20,
+          allow_live_api: isAllowLiveApiEnabled()
         };
         if (state.inboxPlatformFilter && state.inboxPlatformFilter !== "all") {
           args.platform = state.inboxPlatformFilter;
@@ -5838,7 +6335,7 @@
         try {
           await bridge.callTool("cs_curate_valuable_feedback", args, { silent: Boolean(silent) });
           if (!silent) {
-            showToast("已完成 AI 价值重筛（阈值 " + state.minValueScore + "+ 分）");
+            showToast("已完成 AI 价值重筛（阈值 " + minScoreVal + "+ 分）");
           }
         } catch (err) {
           if (!silent) {
@@ -5881,20 +6378,27 @@
             reply_text: replyText
           });
 
-          if (res && res.success === false) {
-            showToast("直接回复未成功: " + (res.message || res.error || "平台连接器返回失败"), true);
+          const dr = (res && res.dispatch_result && typeof res.dispatch_result === "object") ? res.dispatch_result : (res || {});
+          if ((res && res.success === false) || (dr && dr.success === false)) {
+            showToast("直接回复未成功: " + (dr.message || (res && (res.message || res.error)) || "平台连接器返回失败"), true);
             return;
           }
 
-          var effMode = (res && (res.dispatch_mode || res.connector_mode)) ||
+          var sanitizedReplyText = String(
+            ((res && res.reply_draft && res.reply_draft.suggested_reply) || dr.reply_text || (res && res.reply_text) || replyText) || ""
+          ).trim() || replyText;
+
+          var rawMode = dr.mode || dr.dispatch_mode || (res && (res.dispatch_mode || res.connector_mode)) ||
             resolveEffectiveConnectorMode(targetPlat, null, getMetricForPlatform(targetPlat));
-          var isLocalOrBundle = effMode !== "official_api" && effMode !== "external_mcp";
+          var modeMeta = classifyDirectReplyMode(rawMode, targetPlat);
           var copiedOk = false;
-          if (isLocalOrBundle || (res && res.copy_to_clipboard)) {
-            copiedOk = await copyTextToClipboard(replyText);
+          if (modeMeta.isLocalCopy || Boolean(dr.copy_to_clipboard || (res && res.copy_to_clipboard))) {
+            copiedOk = await copyTextToClipboard(sanitizedReplyText);
           }
 
-          var studioUrl = (res && isSafeHttpUrl(res.studio_url) ? res.studio_url : "") ||
+          var studioUrl = (isSafeHttpUrl(dr.studio_url) ? dr.studio_url : "") ||
+            (isSafeHttpUrl(dr.destination) ? dr.destination : "") ||
+            (res && isSafeHttpUrl(res.studio_url) ? res.studio_url : "") ||
             (res && isSafeHttpUrl(res.destination) ? res.destination : "") ||
             getPlatformStudioUrl(targetPlat);
 
@@ -5902,18 +6406,20 @@
           delete state.replyEdits[rKey];
           state.directReplyReceipts[rKey] = {
             sent: true,
-            reply_text: replyText,
-            dispatch_mode: effMode,
+            reply_text: sanitizedReplyText,
+            replied_text: sanitizedReplyText,
+            dispatch_mode: modeMeta.mode,
             studio_url: studioUrl,
             copied: copiedOk,
-            message: (res && res.message) || "已直接回复",
-            timestamp: new Date().toISOString()
+            message: dr.message || (res && res.message) || "已直接回复",
+            replied_at: String(dr.replied_at || dr.timestamp || new Date().toISOString()),
+            timestamp: String(dr.timestamp || dr.replied_at || new Date().toISOString())
           };
           renderAll();
 
           showToast(
             "已直接回复 " + getPlatformMeta(targetPlat).name + " 读者 ✓" +
-            (copiedOk ? "（回复文本已自动复制到剪贴板）" : "")
+            (copiedOk ? "（" + modeMeta.badgeText + "）" : "")
           );
         } catch (err) {
           showToast("发送直接回复失败: " + err.message, true);
@@ -5929,7 +6435,10 @@
         var spec = getSpecForPlatform(pid);
         var modeKey = resolveEffectiveConnectorMode(pid, null, metric);
         var conn = CONNECTOR_LABELS[modeKey] || CONNECTOR_LABELS.export_bundle;
-        var mcpName = (spec && spec.external_mcp_server) || (state.bridges[pid] && state.bridges[pid].server_name) || "";
+        var hubBridge = state.bridges && state.bridges[pid];
+        var mcpName = (!hubBridge || hubBridge.enabled !== false)
+          ? ((spec && spec.external_mcp_server) || (hubBridge && hubBridge.server_name) || "")
+          : "";
         var delta7d = Number(metric.followers_delta_7d || 0);
         var deltaCls = delta7d >= 0 ? "pill-success" : "pill-danger";
         var studioUrl = getPlatformStudioUrl(pid);
@@ -6165,7 +6674,10 @@
                     var modeKey = resolveEffectiveConnectorMode(pid, null, m);
                     var conn = CONNECTOR_LABELS[modeKey] || CONNECTOR_LABELS.export_bundle;
                     var pct = Math.max(4, Math.round(((m.total_views_30d || 0) / maxViews) * 100));
-                    var mcpName = (spec && spec.external_mcp_server) || (state.bridges[pid] && state.bridges[pid].server_name) || "";
+                    var rowBridge = state.bridges && state.bridges[pid];
+                    var mcpName = (!rowBridge || rowBridge.enabled !== false)
+                      ? ((spec && spec.external_mcp_server) || (rowBridge && rowBridge.server_name) || "")
+                      : "";
                     var rowDelta = Number(m.followers_delta_7d || 0);
                     var rowDeltaColor = rowDelta >= 0 ? "var(--color-success)" : "var(--color-danger)";
                     var isConnected = Boolean(m.connected || modeKey === "external_mcp" || modeKey === "official_api");
@@ -6230,10 +6742,14 @@
           ? allUnified
           : allUnified.filter(function (x) { return x.platform === state.inboxPlatformFilter; });
 
+        var minScoreThreshold = Number(state.inboxMinScore !== undefined ? state.inboxMinScore : state.minValueScore) || 75;
         var curatedList = platScoped.filter(function (x) {
           if (x.status === "ignored") return false;
-          if (x.priority === "low_noise" && !x.is_curated) return false;
-          return x.value_score >= state.minValueScore || (x.is_curated && x.value_score >= state.minValueScore);
+          if (x.is_excluded_from_curated || x.priority === "low_noise") return false;
+          if (state.curatedFeedbackLoaded) {
+            return Boolean(x.is_curated) && x.value_score >= minScoreThreshold;
+          }
+          return x.value_score >= minScoreThreshold;
         }).sort(function (a, b) {
           var aSent = Boolean((a.receipt && a.receipt.sent) || a.status === "approved_sent" || a.status === "auto_sent") ? 1 : 0;
           var bSent = Boolean((b.receipt && b.receipt.sent) || b.status === "approved_sent" || b.status === "auto_sent") ? 1 : 0;
@@ -6248,7 +6764,7 @@
         });
 
         var criticalAlertsList = platScoped.filter(function (x) {
-          return x.priority === "critical_alert" || x.risk_score >= 0.45 || /商务|合作|预警|风险/.test(x.value_category) || x.should_notify_creator;
+          return x.priority === "critical_alert" || x.risk_score >= 0.45 || /商务|合作|预警|风险|安全拦截/.test(x.value_category) || x.should_notify_creator;
         }).sort(function (a, b) { return b.value_score - a.value_score; });
 
         var repliedLedgerList = platScoped.filter(function (x) {
@@ -6260,12 +6776,16 @@
         else if (state.inboxFilter === "critical_alerts") activeList = criticalAlertsList;
         else if (state.inboxFilter === "replied_ledger") activeList = repliedLedgerList;
 
-        // Recent incoming like bursts strip for "💬 最新全部反馈"
+        // Recent incoming like & engagement_delta bursts strip for "💬 最新全部反馈"
         var likeEventsHtml = "";
         if (state.inboxFilter === "all_latest") {
           var likeEvents = getRecentSyncEvents().filter(function (ev) {
-            return (ev.kind === "likes" || ev.kind === "like") &&
-              (state.inboxPlatformFilter === "all" || ev.platform === state.inboxPlatformFilter);
+            var isLikesBurst = (ev.kind === "engagement_delta" || ev.kind === "likes" || ev.kind === "like");
+            if (!isLikesBurst) return false;
+            return state.inboxPlatformFilter === "all" ||
+              ev.platform === state.inboxPlatformFilter ||
+              ev.platform === "multi" ||
+              ev.platform === "all";
           }).slice(0, 4);
           if (likeEvents.length) {
             likeEventsHtml =
@@ -6273,9 +6793,16 @@
                 '<strong style="color:var(--color-text-secondary);">⚡ 最新点赞波峰：</strong>' +
                 likeEvents.map(function (ev) {
                   var pm = getPlatformMeta(ev.platform);
-                  return '<button type="button" class="pill" style="cursor:pointer;" data-action="open-platform-hub" data-platform="' + escapeAttr(ev.platform) + '">' +
+                  var isSinglePlat = PLATFORM_IDS.includes(ev.platform);
+                  var burstIcon = ev.kind === "engagement_delta" ? "🔥 " : "👍 ";
+                  var burstLabel = (ev.summary || ev.title || "").slice(0, 24);
+                  var btnAttrs = isSinglePlat
+                    ? 'data-action="open-platform-hub" data-platform="' + escapeAttr(ev.platform) + '"'
+                    : 'data-action="jump-live-event" data-platform="' + escapeAttr(ev.platform) + '" data-dest="analytics"';
+                  return '<button type="button" class="pill" style="cursor:pointer;" ' + btnAttrs + ">" +
+                    burstIcon +
                     '<span style="color:' + escapeAttr(pm.accent) + ';font-weight:600;">' + escapeHtml(pm.name) + "</span> · " +
-                    escapeHtml(ev.title.slice(0, 18)) + " " +
+                    escapeHtml(burstLabel) + " " +
                     '<strong style="color:var(--color-success);">' + escapeHtml(ev.delta_text || "+赞") + "</strong>" +
                   "</button>";
                 }).join("") +
@@ -6355,11 +6882,17 @@
                 '<span style="font-size:12px;font-weight:600;color:var(--color-text-secondary);">AI 最低价值分阈值：</span>' +
                 '<div class="segmented" role="group" aria-label="AI最低价值分选择">' +
                   [60, 75, 85].map(function (sc) {
-                    return '<button type="button" class="seg-btn' + (state.minValueScore === sc ? " active" : "") + ' mono" data-action="set-min-value-score" data-score="' + sc + '">' + sc + "+</button>";
+                    return '<button type="button" class="seg-btn' + (minScoreThreshold === sc ? " active" : "") + ' mono" data-action="set-min-value-score" data-score="' + sc + '">' + sc + "+</button>";
                   }).join("") +
                 "</div>" +
               "</div>" +
-              '<button type="button" class="btn btn-sm btn-soft" style="font-weight:600;" data-action="curate-feedback">✨ 重新 AI 筛选</button>' +
+              '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                '<label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;cursor:pointer;color:var(--color-text-secondary);" title="开启后评论分诊与价值重筛优先调用云端路由模型">' +
+                  '<input type="checkbox" data-action="toggle-allow-live-api"' + (state.allowLiveApi ? " checked" : "") + " />" +
+                  "<span>☁️ 云端模型分诊</span>" +
+                "</label>" +
+                '<button type="button" class="btn btn-sm btn-soft" style="font-weight:600;" data-action="curate-feedback">✨ 重新 AI 筛选</button>' +
+              "</div>" +
             "</div>" +
 
             simBox +
@@ -6369,7 +6902,7 @@
               ? '<div class="empty-box">' +
                   (state.inboxFilter === "replied_ledger"
                     ? "尚无已自动或已直接回复的历史记录，在「✨ AI 价值精选」中点击「🚀 直接回复」即可沉淀至本台账。"
-                    : ("当前筛选条件下暂无达到 " + state.minValueScore + "+ 分的反馈，可调低阈值至 60+ 或点击顶部「🔄 立即刷新」同步新评论。")) +
+                    : ("当前筛选条件下暂无达到 " + minScoreThreshold + "+ 分的反馈，可调低阈值至 60+ 或点击顶部「🔄 立即刷新」同步新评论。")) +
                 "</div>"
               : "<div>" + activeList.map(function (item) {
                   return renderFeedbackCardHtml(item, {
@@ -6472,7 +7005,9 @@
         }
 
         var geminiOk = Boolean(state.providerStatus.gemini);
-        var openaiOk = Boolean(state.providerStatus.openai_compat);
+        var openaiDirectOk = Boolean(state.providerStatus.openai);
+        var deepseekOk = Boolean(state.providerStatus.deepseek);
+        var openaiCompatOk = Boolean(state.providerStatus.openai_compat || openaiDirectOk || deepseekOk);
 
         var modelsHtml =
           '<div class="card" style="margin-bottom:16px;">' +
@@ -6486,7 +7021,11 @@
             '<div class="card-body" style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;">' +
               '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
                 '<span class="pill ' + (geminiOk ? "pill-success" : "") + '">● Gemini API: ' + (geminiOk ? "已连接就绪" : "未配置 (自动启用本地确定性回退)") + "</span>" +
-                '<span class="pill ' + (openaiOk ? "pill-success" : "") + '">● OpenAI-Compatible: ' + (openaiOk ? "已连接就绪" : "按需可选") + "</span>" +
+                '<span class="pill ' + (openaiDirectOk ? "pill-success" : "") + '">● OpenAI: ' + (openaiDirectOk ? "已连接就绪" : "按需可选") + "</span>" +
+                '<span class="pill ' + (deepseekOk ? "pill-success" : "") + '">● DeepSeek: ' + (deepseekOk ? "已连接就绪" : "按需可选") + "</span>" +
+                (!openaiDirectOk && !deepseekOk && openaiCompatOk
+                  ? '<span class="pill pill-success">● OpenAI-Compatible: 已连接就绪</span>'
+                  : "") +
                 '<span class="pill pill-brand">● Local Deterministic Fallback: 始终就绪</span>' +
               "</div>" +
               '<div class="budget-control-row">' +
@@ -6501,11 +7040,12 @@
             '<div class="card-header">' +
               "<div>" +
                 '<h3 class="card-title">六大任务能力多模型路由器 (Multi-Model Capability Router)</h3>' +
-                '<p class="card-subtitle">按任务复杂度精细分配高性价比轻量模型与多模态专用模型，最大化降低日常创作成本</p>' +
+                '<p class="card-subtitle">按任务复杂度精细分配高性价比轻量模型与多模态专用模型，点击任一预设即刻一键持久化生效</p>' +
               "</div>" +
               '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
-                '<button type="button" class="btn btn-soft btn-sm" style="font-weight:600;" data-action="apply-route-preset" data-preset="cost_saver">⚡ 省钱高性价比预设 (Hydrogen + Flash-Lite)</button>' +
-                '<button type="button" class="btn btn-sm" data-action="apply-route-preset" data-preset="openai_saver">OpenAI兼容省钱预设 (DeepSeek + GPT-4o-mini)</button>' +
+                '<button type="button" class="btn btn-soft btn-sm" style="font-weight:600;" data-action="apply-route-preset" data-preset="hydrogen_saver">⚡ 省钱高性价比预设 (Hydrogen + Flash-Lite)</button>' +
+                '<button type="button" class="btn btn-sm" data-action="apply-route-preset" data-preset="ultra_flash_lite">⚡ 极速超省预设 (3.5/3.1 Flash-Lite)</button>' +
+                '<button type="button" class="btn btn-sm" data-action="apply-route-preset" data-preset="openai_saver">OpenAI 省钱预设 (GPT-4o-mini)</button>' +
                 '<button type="button" class="btn btn-primary btn-sm" data-action="save-routes">保存路由与预算设置</button>' +
               "</div>" +
             "</div>" +
@@ -6548,6 +7088,8 @@
                         "<td>" +
                           '<select class="select route-provider" data-cap="' + escapeAttr(cap.id) + '" style="min-width:140px;">' +
                             '<option value="gemini"' + (route.provider === "gemini" ? " selected" : "") + ">gemini</option>" +
+                            '<option value="openai"' + (route.provider === "openai" ? " selected" : "") + ">openai</option>" +
+                            '<option value="deepseek"' + (route.provider === "deepseek" ? " selected" : "") + ">deepseek</option>" +
                             '<option value="openai_compat"' + (route.provider === "openai_compat" ? " selected" : "") + ">openai_compat</option>" +
                             '<option value="local_deterministic"' + (route.provider === "local_deterministic" ? " selected" : "") + ">local_deterministic</option>" +
                           "</select>" +
@@ -6623,7 +7165,9 @@
           target_platforms: state.targetPlatforms.slice(),
           tags: tags,
           video_tier: state.videoTier,
-          approved_high_cost: Boolean(state.approvedHighCost)
+          video_aspect_ratio: resolveVideoAspectArgForComposer(source_modality),
+          approved_high_cost: Boolean(state.approvedHighCost),
+          allow_live_api: isAllowLiveApiEnabled()
         };
       }
 
@@ -6651,7 +7195,8 @@
             title: inp.title,
             raw_text: inp.raw_text,
             target_platforms: inp.target_platforms,
-            video_tier: inp.video_tier
+            video_tier: inp.video_tier,
+            source_modality: inp.source_modality
           }, { silent: Boolean(silent) });
           if (!silent) showToast("成本与可行性测算已更新");
         } catch (err) {
@@ -6671,7 +7216,7 @@
         }
         try {
           var res = await bridge.callTool("cs_adapt_content", inp);
-          if (res && res.requires_user_approval && (!res.artifacts || !res.artifacts.length)) {
+          if (res && (res.requires_approval || res.requires_user_approval) && (!res.artifacts || !res.artifacts.length)) {
             showToast("该跨模态任务超过自动放行预算阈值，请勾选确认后执行", true);
           } else {
             showToast("已完成 " + inp.target_platforms.length + " 端跨模态编译适配");
@@ -6741,11 +7286,13 @@
         var threads = asArray(art.thread_items).map(function (t) { return String(t === null || t === undefined ? "" : t).trim(); }).filter(Boolean);
         if (art.platform === "x" && threads.length) {
           return threads.map(function (t, i) {
-            return "(" + (i + 1) + "/" + threads.length + ") " + t;
+            return /^\(?\d+\s*\/\s*\d+\)?\s/.test(t) ? t : ("(" + (i + 1) + "/" + threads.length + ") " + t);
           }).join("\n\n");
         }
         if (art.platform === "xiaohongshu") {
-          var tagsStr = asArray(art.tags).map(function (t) { return "#" + String(t).replace(/^#/, ""); }).join(" ").trim();
+          var tagsList = asArray(art.tags).map(function (t) { return "#" + String(t).replace(/^#/, ""); });
+          var missingTags = tagsList.filter(function (tag) { return body.indexOf(tag) === -1; });
+          var tagsStr = missingTags.join(" ").trim();
           var xhsBlocks = [];
           if (title) xhsBlocks.push(title);
           if (body) xhsBlocks.push(body);
@@ -6783,34 +7330,50 @@
         if (modal) modal.classList.remove("open");
       }
 
-      function applyRoutePreset(presetName) {
+      async function applyRoutePreset(presetName) {
+        var normKey = presetName === "cost_saver" ? "hydrogen_saver" : String(presetName || "hydrogen_saver");
         var presets = {
-          cost_saver: {
+          hydrogen_saver: {
+            presetName: "hydrogen_saver",
             budget: 0.15,
             label: "省钱高性价比预设 (Hydrogen + Flash-Lite)",
             map: {
-              deep_rewrite:     { provider: "gemini", model: "gemini-4-hydrogen",         fallback_model: "gemini-3.5-flash-lite", max_cost_usd: 0.06 },
-              fast_triage:      { provider: "gemini", model: "gemini-3.5-flash-lite",     fallback_model: "gemini-3.1-flash-lite", max_cost_usd: 0.01 },
-              persona_reply:    { provider: "gemini", model: "gemini-3.5-flash-lite",     fallback_model: "gemini-3.1-flash-lite", max_cost_usd: 0.02 },
-              image_generation: { provider: "gemini", model: "gemini-nano-banana-2.1",    fallback_model: "local_deterministic",   max_cost_usd: 0.05 },
-              speech_tts:       { provider: "gemini", model: "gemini-3.8-flash-lite-tts", fallback_model: "local_deterministic",   max_cost_usd: 0.03 },
-              video_generation: { provider: "gemini", model: "gemini-omni-1.2-flash",     fallback_model: "local_deterministic",   max_cost_usd: 0.25 }
+              deep_rewrite:     { provider: "gemini", model: "gemini-4-hydrogen",         fallback_model: "gemini-3.5-flash-lite",     max_cost_usd: 0.04 },
+              fast_triage:      { provider: "gemini", model: "gemini-3.5-flash-lite",     fallback_model: "gemini-3.1-flash-lite",     max_cost_usd: 0.01 },
+              persona_reply:    { provider: "gemini", model: "gemini-4-hydrogen",         fallback_model: "gemini-3.5-flash-lite",     max_cost_usd: 0.02 },
+              image_generation: { provider: "gemini", model: "gemini-nano-banana-2.1",    fallback_model: "gemini-3.1-flash-lite-image", max_cost_usd: 0.05 },
+              speech_tts:       { provider: "gemini", model: "gemini-3.8-flash-lite-tts", fallback_model: "local_deterministic",       max_cost_usd: 0.03 },
+              video_generation: { provider: "gemini", model: "gemini-omni-1.2-flash",     fallback_model: "local_deterministic",       max_cost_usd: 0.40 }
+            }
+          },
+          ultra_flash_lite: {
+            presetName: "ultra_flash_lite",
+            budget: 0.12,
+            label: "极速超省预设 (3.5/3.1 Flash-Lite)",
+            map: {
+              deep_rewrite:     { provider: "gemini", model: "gemini-3.5-flash-lite",     fallback_model: "gemini-3.1-flash-lite",     max_cost_usd: 0.04 },
+              fast_triage:      { provider: "gemini", model: "gemini-3.1-flash-lite",     fallback_model: null,                        max_cost_usd: 0.01 },
+              persona_reply:    { provider: "gemini", model: "gemini-3.5-flash-lite",     fallback_model: "gemini-3.1-flash-lite",     max_cost_usd: 0.02 },
+              image_generation: { provider: "gemini", model: "gemini-nano-banana-2.1",    fallback_model: "gemini-3.1-flash-lite-image", max_cost_usd: 0.05 },
+              speech_tts:       { provider: "gemini", model: "gemini-3.8-flash-lite-tts", fallback_model: "local_deterministic",       max_cost_usd: 0.03 },
+              video_generation: { provider: "gemini", model: "gemini-omni-1.2-flash",     fallback_model: "local_deterministic",       max_cost_usd: 0.40 }
             }
           },
           openai_saver: {
+            presetName: "openai_saver",
             budget: 0.15,
-            label: "OpenAI兼容高性价比预设 (DeepSeek + GPT-4o-mini)",
+            label: "OpenAI 省钱预设 (GPT-4o-mini)",
             map: {
-              deep_rewrite:     { provider: "openai_compat", model: "deepseek-chat",             fallback_model: "gemini-4-hydrogen",     max_cost_usd: 0.05 },
-              fast_triage:      { provider: "openai_compat", model: "gpt-4o-mini",               fallback_model: "gemini-3.5-flash-lite", max_cost_usd: 0.01 },
-              persona_reply:    { provider: "openai_compat", model: "gpt-4o-mini",               fallback_model: "gemini-3.5-flash-lite", max_cost_usd: 0.02 },
-              image_generation: { provider: "gemini",        model: "gemini-nano-banana-2.1",    fallback_model: "local_deterministic",   max_cost_usd: 0.05 },
-              speech_tts:       { provider: "gemini",        model: "gemini-3.8-flash-lite-tts", fallback_model: "local_deterministic",   max_cost_usd: 0.03 },
-              video_generation: { provider: "gemini",        model: "gemini-omni-1.2-flash",     fallback_model: "local_deterministic",   max_cost_usd: 0.25 }
+              deep_rewrite:     { provider: "openai", model: "gpt-4o-mini",               fallback_model: "gemini-3.5-flash-lite",     max_cost_usd: 0.04 },
+              fast_triage:      { provider: "openai", model: "gpt-4o-mini",               fallback_model: "gemini-3.5-flash-lite",     max_cost_usd: 0.01 },
+              persona_reply:    { provider: "openai", model: "gpt-4o-mini",               fallback_model: "gemini-3.5-flash-lite",     max_cost_usd: 0.02 },
+              image_generation: { provider: "gemini", model: "gemini-nano-banana-2.1",    fallback_model: "gemini-3.1-flash-lite-image", max_cost_usd: 0.05 },
+              speech_tts:       { provider: "gemini", model: "gemini-3.8-flash-lite-tts", fallback_model: "local_deterministic",       max_cost_usd: 0.03 },
+              video_generation: { provider: "gemini", model: "gemini-omni-1.2-flash",     fallback_model: "local_deterministic",       max_cost_usd: 0.40 }
             }
           }
         };
-        var p = presets[presetName];
+        var p = presets[normKey];
         if (!p) return;
         state.draftBudgetUsd = p.budget;
         state.draftRoutes = ensureDefaultRoutes(state.draftRoutes).map(function (r) {
@@ -6818,7 +7381,15 @@
           return Object.assign({}, r, over);
         });
         renderModelsAndBudget();
-        showToast("已套用「" + p.label + "」，点击「保存路由与预算设置」即可持久化");
+        try {
+          await bridge.callTool("cs_update_routes", {
+            preset_name: p.presetName,
+            budget_threshold_usd: Number(state.draftBudgetUsd)
+          });
+          showToast("已一键激活并持久化「" + p.label + "」");
+        } catch (err) {
+          showToast("应用预设路由失败: " + err.message, true);
+        }
       }
 
       /* =========================================================================
@@ -6870,16 +7441,20 @@
         } else if (action === "sync-live-now") {
           runLiveSync({ silent: false, isAuto: false });
         } else if (action === "jump-live-event") {
-          var evPlat = target.getAttribute("data-platform") || "zhihu";
+          var plat = (target.getAttribute("data-platform") || "").trim().toLowerCase();
           var evDest = target.getAttribute("data-dest") || "hub";
+          var evPrio = target.getAttribute("data-priority") || "";
           state.liveEventsOpen = false;
           renderLiveEventsPopover();
           if (evDest === "inbox") {
-            state.inboxPlatformFilter = evPlat;
-            state.inboxFilter = "ai_curated";
+            state.inboxPlatformFilter = PLATFORM_IDS.includes(plat) ? plat : "all";
+            state.inboxFilter = evPrio === "critical_alert" ? "critical_alerts" : "ai_curated";
             switchTab("inbox");
+          } else if (evDest === "analytics" || !PLATFORM_IDS.includes(plat)) {
+            state.analyticsViewMode = "overview";
+            switchTab("analytics");
           } else {
-            openPlatformLiveHub(evPlat, true);
+            openPlatformLiveHub(plat, true);
           }
         } else if (action === "open-platform-hub") {
           openPlatformLiveHub(target.getAttribute("data-platform") || "zhihu", true);
@@ -7028,6 +7603,16 @@
           }
           renderComposerControls();
           scheduleAutoEstimate();
+        } else if (action === "select-video-aspect") {
+          var nextAspect = target.getAttribute("data-aspect") || "auto";
+          state.videoAspectRatio = (nextAspect === "16:9" || nextAspect === "9:16") ? nextAspect : "auto";
+          renderComposerControls();
+          scheduleAutoEstimate();
+        } else if (action === "toggle-allow-live-api") {
+          state.allowLiveApi = Boolean(target.checked);
+          state.allowLiveApiTouched = true;
+          renderEstimatePanel();
+          renderInboxAndPersonas();
         } else if (action === "toggle-high-cost-approval") {
           state.approvedHighCost = Boolean(target.checked);
           renderEstimatePanel();
@@ -7044,7 +7629,9 @@
           renderInboxAndPersonas();
         } else if (action === "set-min-value-score") {
           var nextScore = Number(target.getAttribute("data-score") || 75);
-          state.minValueScore = Number.isFinite(nextScore) ? nextScore : 75;
+          var safeScore = Number.isFinite(nextScore) ? nextScore : 75;
+          state.minValueScore = safeScore;
+          state.inboxMinScore = safeScore;
           renderInboxAndPersonas();
           runCurateFeedback(true);
         } else if (action === "curate-feedback") {
@@ -7109,7 +7696,8 @@
               platform: cPlat,
               post_title: cPost,
               author_name: cAuthor,
-              content: cBody
+              content: cBody,
+              allow_live_api: isAllowLiveApiEnabled()
             });
             showToast("已完成新评论分诊并载入 AI 价值精选中枢");
           } catch (err) {
@@ -7151,7 +7739,7 @@
             showToast("保存人设失败: " + err.message, true);
           }
         } else if (action === "apply-route-preset") {
-          applyRoutePreset(target.getAttribute("data-preset") || "cost_saver");
+          await applyRoutePreset(target.getAttribute("data-preset") || "hydrogen_saver");
         } else if (action === "save-routes") {
           try {
             var combinedRoutes = state.draftRoutes.map(function (r) {
@@ -7227,7 +7815,7 @@
         if (el.id === "auto-refresh-select") {
           setAutoRefreshInterval(Number(el.value || 0), false);
         } else if (el.id === "inbox-plat-select") {
-          state.inboxPlatformFilter = el.value || "all";
+          state.inboxPlatformFilter = PLATFORM_IDS.includes(el.value) ? el.value : "all";
           renderInboxAndPersonas();
           runCurateFeedback(true);
         } else if (el.id === "sim-cmt-plat") {
