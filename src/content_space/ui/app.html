@@ -428,11 +428,292 @@
 
     .mono {
       font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Live Sync & Auto-Refresh Control Bar */
+    .live-sync-cluster {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      position: relative;
+    }
+
+    .live-events-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .live-status-pill {
+      appearance: none;
+      border: 1px solid var(--color-border-primary);
+      background: var(--color-background-secondary);
+      color: var(--color-text-secondary);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.14s ease;
+      white-space: nowrap;
+    }
+
+    .live-status-pill:hover {
+      background: var(--color-background-tertiary);
+      border-color: var(--color-border-strong);
+      color: var(--color-text-primary);
+    }
+
+    .live-pulse-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--color-success);
+      flex-shrink: 0;
+      box-shadow: 0 0 0 0 rgba(15, 157, 88, 0.45);
+      animation: livePulse 2.4s ease-out infinite;
+    }
+
+    .live-pulse-dot.paused {
+      background: var(--color-warning);
+      animation: none;
+      box-shadow: none;
+    }
+
+    .live-pulse-dot.syncing {
+      background: var(--color-brand);
+      animation: livePulse 0.9s ease-out infinite;
+    }
+
+    @keyframes livePulse {
+      0% { box-shadow: 0 0 0 0 rgba(15, 157, 88, 0.42); }
+      70% { box-shadow: 0 0 0 6px rgba(15, 157, 88, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(15, 157, 88, 0); }
+    }
+
+    .live-sync-btn .sync-icon {
+      display: inline-block;
+      line-height: 1;
+      transition: transform 0.2s ease;
+    }
+
+    .live-sync-btn.syncing .sync-icon {
+      animation: spin 0.8s linear infinite;
+    }
+
+    .select-compact {
+      width: auto;
+      padding: 4px 8px;
+      font-size: 11.5px;
+      font-weight: 500;
+      height: 28px;
+      border-radius: var(--border-radius-sm);
+      background: var(--color-background-primary);
+      color: var(--color-text-secondary);
+    }
+
+    .live-event-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--color-brand-soft);
+      color: var(--color-brand);
+    }
+
+    .live-events-popover {
+      display: none;
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      width: 370px;
+      max-width: calc(100vw - 20px);
+      background: var(--color-background-primary);
+      border: 1px solid var(--color-border-primary);
+      border-radius: var(--border-radius-md);
+      box-shadow: var(--shadow-md);
+      z-index: 75;
+      overflow: hidden;
+    }
+
+    .live-events-popover.open {
+      display: block;
+    }
+
+    .live-events-list {
+      max-height: 310px;
+      overflow-y: auto;
+    }
+
+    .live-event-row {
+      width: 100%;
+      text-align: left;
+      appearance: none;
+      border: none;
+      border-bottom: 1px solid var(--color-border-primary);
+      background: transparent;
+      padding: 9px 13px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      transition: background 0.12s ease;
+    }
+
+    .live-event-row:last-child {
+      border-bottom: none;
+    }
+
+    .live-event-row:hover {
+      background: var(--color-background-secondary);
+    }
+
+    /* Platform Live Hub & Curation Command Center */
+    .hub-kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    @media (max-width: 1024px) {
+      .hub-kpi-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 680px) {
+      .hub-kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .hub-split-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: 14px;
+      align-items: start;
+    }
+
+    @media (max-width: 980px) {
+      .hub-split-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .post-act-card {
+      padding: 12px 15px;
+      border-bottom: 1px solid var(--color-border-primary);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .post-act-card:last-child {
+      border-bottom: none;
+    }
+
+    .post-act-metrics {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--color-text-secondary);
+    }
+
+    .delta-up {
+      color: var(--color-success);
+      font-weight: 600;
+      font-size: 11px;
+      margin-left: 2px;
+    }
+
+    .curation-toolbar {
+      padding: 10px 16px;
+      background: var(--color-background-secondary);
+      border-bottom: 1px solid var(--color-border-primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .value-score-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11.2px;
+      font-weight: 650;
+      white-space: nowrap;
+    }
+
+    .value-score-pill.tier-top {
+      background: rgba(220, 38, 38, 0.11);
+      color: var(--color-danger);
+    }
+
+    .value-score-pill.tier-high {
+      background: var(--color-brand-soft);
+      color: var(--color-brand);
+    }
+
+    .value-score-pill.tier-biz {
+      background: var(--color-warning-soft);
+      color: var(--color-warning);
+    }
+
+    .value-score-pill.tier-good {
+      background: var(--color-success-soft);
+      color: var(--color-success);
+    }
+
+    .why-valuable-bar {
+      padding: 7px 11px;
+      border-radius: var(--border-radius-sm);
+      background: var(--color-brand-soft);
+      border-left: 2.5px solid var(--color-brand);
+      font-size: 11.8px;
+      color: var(--color-text-primary);
+      margin: 7px 0;
+      word-break: break-word;
+    }
+
+    .direct-reply-workspace {
+      margin-top: 9px;
+      padding: 10px 12px;
+      border-radius: var(--border-radius-sm);
+      border: 1px solid var(--color-border-primary);
+      background: var(--color-background-secondary);
+    }
+
+    .direct-reply-receipt {
+      margin-top: 8px;
+      padding: 9px 12px;
+      border-radius: var(--border-radius-sm);
+      background: var(--color-success-soft);
+      border: 1px solid rgba(15, 157, 88, 0.25);
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
     }
 
     /* Segmented Control */
     .segmented {
       display: inline-flex;
+      flex-wrap: wrap;
+      max-width: 100%;
       padding: 2px;
       border-radius: var(--border-radius-sm);
       background: var(--color-background-tertiary);
@@ -449,6 +730,14 @@
       border-radius: 4px;
       font-size: 12px;
       font-weight: 500;
+    }
+
+    @media (max-width: 480px) {
+      .seg-btn {
+        white-space: normal;
+        text-align: center;
+        flex: 1 1 auto;
+      }
     }
 
     .seg-btn.active {
@@ -1535,11 +1824,60 @@
       color: var(--color-text-secondary);
     }
 
+    /* Responsive Refinement for 768px Split & 360px Antigravity Aux Side Pane */
+    @media (max-width: 768px) {
+      .topbar {
+        padding: 9px 12px;
+        gap: 8px;
+      }
+      .topbar-actions {
+        width: 100%;
+        justify-content: space-between;
+        flex-wrap: wrap;
+      }
+      .live-events-popover {
+        left: 0;
+        right: auto;
+        width: min(360px, calc(100vw - 24px));
+      }
+    }
+
     /* Compact Narrow-Pane Layout (360px-420px Antigravity Aux Side Pane) */
     @media (max-width: 600px) {
       .topbar {
         padding: 8px 10px;
         gap: 7px;
+      }
+      .topbar-actions {
+        order: 2;
+        width: 100%;
+        gap: 5px;
+      }
+      .live-sync-cluster {
+        flex: 1 1 auto;
+        min-width: 0;
+        gap: 4px;
+        position: static;
+      }
+      .live-events-wrap {
+        position: static;
+      }
+      .live-events-popover {
+        left: 10px;
+        right: 10px;
+        width: auto;
+        max-width: none;
+        top: calc(100% + 4px);
+      }
+      .live-status-pill {
+        padding: 3px 8px;
+        font-size: 11px;
+        max-width: 100%;
+      }
+      .select-compact {
+        padding: 3px 6px;
+        font-size: 11px;
+        height: 26px;
       }
       .nav-tabs {
         order: 3;
@@ -1568,6 +1906,9 @@
       .card-body {
         padding: 12px;
       }
+      .curation-toolbar {
+        padding: 9px 12px;
+      }
       .preview-stage {
         padding: 10px;
       }
@@ -1587,6 +1928,9 @@
     @media (max-width: 440px) {
       .brand-title {
         display: none;
+      }
+      .hub-kpi-grid {
+        grid-template-columns: minmax(0, 1fr);
       }
       .kpi-card {
         padding: 11px 12px;
@@ -1633,24 +1977,24 @@
         <button type="button" class="nav-tab active" data-action="switch-tab" data-tab="showcase">
           <span>八端展示器</span>
           <span class="nav-count" id="nav-art-count">0</span>
-          <span class="kbd-hint">Alt+1</span>
+          <span class="kbd-hint" data-nav-idx="1">Alt+1</span>
         </button>
         <button type="button" class="nav-tab" data-action="switch-tab" data-tab="create">
           <span>跨模态创作台</span>
-          <span class="kbd-hint">Alt+2</span>
+          <span class="kbd-hint" data-nav-idx="2">Alt+2</span>
         </button>
         <button type="button" class="nav-tab" data-action="switch-tab" data-tab="analytics">
           <span>全域账户数据</span>
-          <span class="kbd-hint">Alt+3</span>
+          <span class="kbd-hint" data-nav-idx="3">Alt+3</span>
         </button>
         <button type="button" class="nav-tab" data-action="switch-tab" data-tab="inbox">
           <span>互动与人设</span>
           <span class="nav-count alert" id="nav-reply-count" style="display:none">0</span>
-          <span class="kbd-hint">Alt+4</span>
+          <span class="kbd-hint" data-nav-idx="4">Alt+4</span>
         </button>
         <button type="button" class="nav-tab" data-action="switch-tab" data-tab="models">
           <span>模型与预算</span>
-          <span class="kbd-hint">Alt+5</span>
+          <span class="kbd-hint" data-nav-idx="5">Alt+5</span>
         </button>
       </nav>
 
@@ -1659,7 +2003,32 @@
           <span class="spinner"></span>
           <span id="busy-label">同步中…</span>
         </span>
-        <button type="button" class="btn btn-sm icon-btn" data-action="refresh-dashboard" title="刷新全域数据">↻</button>
+
+        <div class="live-sync-cluster" aria-label="实时同步与自动刷新控制栏">
+          <div class="live-events-wrap" id="live-events-wrap">
+            <button type="button" class="live-status-pill" id="live-status-trigger" data-action="toggle-live-events" title="查看八端最近实时点赞与评论动态流">
+              <span class="live-pulse-dot" id="live-pulse-dot"></span>
+              <span id="live-sync-reltime">上次同步: 刚刚</span>
+              <span class="live-event-badge" id="live-event-count" style="display:none;">0</span>
+              <span style="font-size:10px;opacity:0.7;">▾</span>
+            </button>
+            <div class="live-events-popover" id="live-events-popover" role="dialog" aria-label="最近实时动态流"></div>
+          </div>
+
+          <button type="button" class="btn btn-sm live-sync-btn" id="btn-sync-now" data-action="sync-live-now" title="立即同步八端最新点赞、评论与高价值反馈">
+            <span class="sync-icon" id="sync-now-icon">🔄</span>
+            <span>立即刷新</span>
+          </button>
+
+          <select id="auto-refresh-select" class="select select-compact" aria-label="自动刷新间隔" title="切换后台自动同步轮询间隔（窗口隐藏时自动暂停）">
+            <option value="0">自动刷新: 手动</option>
+            <option value="30">自动刷新: 30秒</option>
+            <option value="60">自动刷新: 1分钟</option>
+            <option value="300">自动刷新: 5分钟</option>
+          </select>
+        </div>
+
+        <button type="button" class="btn btn-sm icon-btn" data-action="refresh-dashboard" title="全量重载工作台快照">↻</button>
         <button type="button" class="btn btn-sm icon-btn" data-action="toggle-theme" id="theme-toggle-btn" title="切换浅色 / 深色主题">☾</button>
       </div>
     </header>
@@ -2093,6 +2462,53 @@
         }
       };
 
+      const PLATFORM_STUDIO_URLS = {
+        zhihu:       "https://zhuanlan.zhihu.com/write",
+        xiaohongshu: "https://creator.xiaohongshu.com",
+        bilibili:    "https://member.bilibili.com",
+        x:           "https://x.com/compose/post",
+        csdn:        "https://mp.csdn.net",
+        wechat_mp:   "https://mp.weixin.qq.com",
+        xiaoyuzhou:  "https://podcaster.xiaoyuzhoufm.com",
+        youtube:     "https://studio.youtube.com"
+      };
+
+      const IS_MAC_OS = /Mac|iPhone|iPad/i.test(
+        (typeof navigator !== "undefined" && (
+          (navigator.userAgentData && navigator.userAgentData.platform) ||
+          navigator.platform ||
+          navigator.userAgent
+        )) || ""
+      );
+
+      function getPlatformStudioUrl(pid) {
+        if (pid && Object.prototype.hasOwnProperty.call(PLATFORM_STUDIO_URLS, pid)) {
+          return PLATFORM_STUDIO_URLS[pid];
+        }
+        return "";
+      }
+
+      function formatNavShortcut(idx) {
+        return IS_MAC_OS ? ("⌥" + idx) : ("Alt+" + idx);
+      }
+
+      function formatDirectReplyShortcutHint() {
+        return IS_MAC_OS ? "⌘↵ 直接回复" : "Ctrl+Enter 直接回复";
+      }
+
+      function syncOsShortcutHints() {
+        document.querySelectorAll("[data-nav-idx]").forEach(function (el) {
+          var n = el.getAttribute("data-nav-idx") || "1";
+          var tip = IS_MAC_OS ? ("Option + " + n + " 切换工作区") : ("Alt + " + n + " 切换工作区");
+          el.textContent = formatNavShortcut(n);
+          el.setAttribute("title", tip);
+          var navBtn = el.closest(".nav-tab");
+          if (navBtn) {
+            navBtn.setAttribute("title", tip);
+          }
+        });
+      }
+
       function getPlatformMeta(pid) {
         if (pid && Object.prototype.hasOwnProperty.call(PLATFORM_META, pid)) {
           return PLATFORM_META[pid];
@@ -2123,6 +2539,15 @@
         artifacts: [],
         metrics: [],
         replies: [],
+        post_activities: [],
+        curated_feedback: [],
+        sync_status: {
+          last_synced_at: "",
+          recent_events: [],
+          likes_delta: 0,
+          comments_delta: 0,
+          new_comments_count: 0
+        },
         personas: [],
         routes: [],
         extraPlatformRoutes: [],
@@ -2130,6 +2555,14 @@
         bridges: {},
         providerStatus: { gemini: false, openai_compat: false, local_deterministic: true },
         budgetThresholdUsd: 0.20,
+
+        // Global Live Sync & Auto-Refresh state
+        lastSyncEpochMs: 0,
+        isSyncingLive: false,
+        liveEventsOpen: false,
+        autoRefreshSeconds: 0,
+        autoRefreshPausedByHidden: false,
+        isTornDown: false,
 
         // Workspace 2: Create & Adapt state
         composerMode: "edit", // "edit" | "preview"
@@ -2139,11 +2572,25 @@
         lastEstimate: null,
         lastPublishResults: {},
 
-        // Workspace 4: Inbox & Personas state
-        inboxFilter: "all", // "all" | "high_priority" | "pending_review" | "sent" | "ignored"
+        // Workspace 3: Analytics & Unified Platform Live Hub state
+        analyticsViewMode: "overview", // "overview" | "platform_hub"
+        hubPlatform: "zhihu",
+        hubReplyTab: "pending_valuable", // "pending_valuable" | "agent_history"
+
+        // Workspace 4: Inbox, AI High-Value Curation & Direct Reply state
+        inboxFilter: "ai_curated", // "ai_curated" | "all_latest" | "critical_alerts" | "replied_ledger"
+        inboxPlatformFilter: "all",
+        minValueScore: 75,
         showTriageSimulator: false,
-        replyEdits: {},     // { [replyId]: { text: string, variant: 'A'|'B' } }
-        personaEdits: {},   // { [platformId]: { autonomy_level?: string, style_instructions?: string } }
+        simDraft: {
+          plat: "zhihu",
+          author: "架构师林舟",
+          post: "单源八端跨模态工程实践",
+          text: "请问 L1 动态图文配音视频在没有配置云端 API Key 的离线环境下也能稳定生成吗？"
+        },
+        replyEdits: {},          // { [cardKey]: { text: string, variant: 'A'|'B'|'custom' } }
+        directReplyReceipts: {}, // { [cardKey]: { sent: true, reply_text, dispatch_mode, studio_url, copied, timestamp, message } }
+        personaEdits: {},        // { [platformId]: { autonomy_level?: string, style_instructions?: string } }
         selectedPersonaPlatform: "zhihu",
 
         // Workspace 5: Draft Routes state
@@ -2273,17 +2720,22 @@
         if (!rawHtml || typeof rawHtml !== "string") return "";
         try {
           var doc = new DOMParser().parseFromString(rawHtml, "text/html");
-          var blockedTags = ["script", "iframe", "object", "embed", "form", "meta", "link", "base", "style", "svg", "math", "noscript", "template"];
+          var blockedTags = [
+            "script", "iframe", "object", "embed", "form", "meta", "link", "base",
+            "style", "svg", "math", "noscript", "template", "button", "input",
+            "select", "textarea", "option", "dialog", "portal", "fencedframe",
+            "frame", "frameset", "applet"
+          ];
           blockedTags.forEach(function (tag) {
             doc.querySelectorAll(tag).forEach(function (el) { el.remove(); });
           });
-          var strippedAttrs = ["srcset", "poster", "formaction", "ping", "background", "xlink:href", "srcdoc"];
+          var strippedAttrs = ["srcset", "poster", "formaction", "ping", "background", "xlink:href", "srcdoc", "id", "name", "class", "autofocus"];
           doc.body.querySelectorAll("*").forEach(function (el) {
             Array.from(el.attributes).forEach(function (attr) {
               var name = attr.name.toLowerCase();
               var val = String(attr.value || "");
               var cleanVal = val.replace(/[\u0000-\u0020]+/g, "");
-              if (name.indexOf("on") === 0 || strippedAttrs.indexOf(name) >= 0) {
+              if (name.indexOf("on") === 0 || name.indexOf("data-") === 0 || strippedAttrs.indexOf(name) >= 0) {
                 el.removeAttribute(attr.name);
               } else if (name === "style") {
                 var cleanStyle = val
@@ -2291,7 +2743,8 @@
                   .replace(/url\s*\([^)]*\)/gi, "")
                   .replace(/expression\s*\([^)]*\)/gi, "")
                   .replace(/javascript\s*:/gi, "")
-                  .replace(/position\s*:\s*(?:fixed|sticky)/gi, "position:relative");
+                  .replace(/position\s*:\s*(?:fixed|sticky|absolute)/gi, "position:relative")
+                  .replace(/z-index\s*:[^;]+;?/gi, "");
                 el.setAttribute("style", cleanStyle);
               } else if (name === "src") {
                 var allowedSrc = isSafeMediaDataUrl(val) || val.indexOf("blob:") === 0 ||
@@ -2794,7 +3247,12 @@
         },
 
         teardown: function () {
+          state.isTornDown = true;
+          state.liveEventsOpen = false;
           clearTimeout(estimateDebounceTimer);
+          clearTimeout(this.initDashboardTimer);
+          clearAllSyncTimers();
+          document.removeEventListener("visibilitychange", onDocumentVisibilityChange);
           this.pending.forEach(function (entry) {
             clearTimeout(entry.timer);
           });
@@ -2866,7 +3324,8 @@
             self.sendNotification("ui/notifications/initialized", {});
             renderAll();
 
-            setTimeout(function () {
+            self.initDashboardTimer = setTimeout(function () {
+              if (state.isTornDown) return;
               if (!self.initialToolResultReceived || !state.dashboardLoaded) {
                 self.callTool("cs_get_dashboard", {}, { silent: self.initialToolResultReceived }).catch(function (err) {
                   showToast("初始化面板失败: " + err.message, true);
@@ -2875,7 +3334,7 @@
             }, 300);
           }).catch(function () {
             // Timeout fallback when embedded in regular HTTP iframe instead of MCP host
-            if (self.mode !== "mcp") {
+            if (self.mode !== "mcp" && !state.isTornDown) {
               self.activateWebMode();
             }
           });
@@ -2883,8 +3342,14 @@
 
         activateWebMode: function () {
           var self = this;
-          if (self.mode === "mcp") return;
+          if (self.mode === "mcp" || state.isTornDown) return;
           self.mode = "web";
+          if (typeof window !== "undefined" && window.location && window.location.protocol && !/^https?:$/i.test(window.location.protocol)) {
+            self.updateModeBadge("Standalone");
+            setBusy(false);
+            renderAll();
+            return;
+          }
           self.updateModeBadge("Local Web");
           setBusy(true, "加载本地面板…");
           fetch("/api/bootstrap", {
@@ -2916,6 +3381,7 @@
 
         callTool: async function (name, args, options) {
           var opts = options || {};
+          if (state.isTornDown) return null;
           if (!opts.silent) {
             setBusy(true, "执行 " + name + "…");
           }
@@ -2948,7 +3414,11 @@
             }
 
             if (payload) {
-              hydrateState(payload, { toolName: name });
+              hydrateState(payload, {
+                toolName: name,
+                toolArgs: args || {},
+                isBackgroundAuto: Boolean(opts.isBackgroundAuto)
+              });
             }
             return payload;
           } finally {
@@ -3084,19 +3554,196 @@
         return splitRoutesAndEnsureDefaults(routes).baseRoutes;
       }
 
+      /* ---------------- Live Sync, Auto-Refresh & Activity Normalization ---------------- */
+      var autoRefreshTimer = null;
+      var relTimeTicker = null;
+
+      function clearAutoRefreshTimer() {
+        if (autoRefreshTimer !== null) {
+          clearInterval(autoRefreshTimer);
+          autoRefreshTimer = null;
+        }
+      }
+
+      function clearAllSyncTimers() {
+        clearAutoRefreshTimer();
+        if (relTimeTicker !== null) {
+          clearInterval(relTimeTicker);
+          relTimeTicker = null;
+        }
+      }
+
+      function startRelTimeTicker() {
+        if (state.isTornDown || (typeof document !== "undefined" && document.hidden)) return;
+        if (relTimeTicker === null) {
+          relTimeTicker = setInterval(function () {
+            if (state.isTornDown || (typeof document !== "undefined" && document.hidden)) return;
+            updateLiveSyncBarDom();
+          }, 10000);
+        }
+      }
+
+      function setAutoRefreshInterval(seconds, silentToast) {
+        var sec = Math.max(0, Number(seconds || 0));
+        if (!Number.isFinite(sec)) sec = 0;
+        state.autoRefreshSeconds = sec;
+        clearAutoRefreshTimer();
+
+        if (sec > 0 && !state.isTornDown) {
+          if (typeof document !== "undefined" && document.hidden) {
+            state.autoRefreshPausedByHidden = true;
+          } else {
+            state.autoRefreshPausedByHidden = false;
+            autoRefreshTimer = setInterval(function () {
+              if (state.isTornDown || (typeof document !== "undefined" && document.hidden)) return;
+              runLiveSync({ silent: true, isAuto: true });
+            }, sec * 1000);
+          }
+        } else {
+          state.autoRefreshPausedByHidden = false;
+        }
+
+        updateLiveSyncBarDom();
+        if (!silentToast) {
+          if (sec === 0) {
+            showToast("已切换为手动同步模式");
+          } else {
+            var label = sec >= 60 ? ((sec / 60) + "分钟") : (sec + "秒");
+            showToast("已开启后台自动刷新（每 " + label + " 同步一次，窗口隐藏自动暂停）");
+          }
+        }
+      }
+
+      function onDocumentVisibilityChange() {
+        if (state.isTornDown) return;
+        if (typeof document !== "undefined" && document.hidden) {
+          clearAutoRefreshTimer();
+          if (relTimeTicker !== null) {
+            clearInterval(relTimeTicker);
+            relTimeTicker = null;
+          }
+          if (state.autoRefreshSeconds > 0) {
+            state.autoRefreshPausedByHidden = true;
+          }
+          updateLiveSyncBarDom();
+        } else {
+          startRelTimeTicker();
+          if (state.autoRefreshSeconds > 0) {
+            var wasPaused = state.autoRefreshPausedByHidden;
+            state.autoRefreshPausedByHidden = false;
+            setAutoRefreshInterval(state.autoRefreshSeconds, true);
+            var elapsedMs = state.lastSyncEpochMs ? (Date.now() - state.lastSyncEpochMs) : Infinity;
+            if (wasPaused && elapsedMs >= state.autoRefreshSeconds * 1000) {
+              runLiveSync({ silent: true, isAuto: true });
+            }
+          } else {
+            updateLiveSyncBarDom();
+          }
+        }
+      }
+
+      function formatRelativeTimeAgo(epochMs, isoStr) {
+        var ts = Number(epochMs || 0);
+        if (!ts && isoStr) {
+          var parsed = Date.parse(String(isoStr));
+          if (Number.isFinite(parsed)) ts = parsed;
+        }
+        if (!ts) return "刚刚";
+        var diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+        if (diffSec < 10) return "刚刚";
+        if (diffSec < 60) return diffSec + "秒前";
+        var diffMin = Math.floor(diffSec / 60);
+        if (diffMin < 60) return diffMin + "分钟前";
+        var diffHr = Math.floor(diffMin / 60);
+        if (diffHr < 24) return diffHr + "小时前";
+        return Math.floor(diffHr / 24) + "天前";
+      }
+
+      function normalizePostActivitiesList(rawInput, defaultPlatform) {
+        if (!rawInput) return [];
+        var flat = [];
+        if (Array.isArray(rawInput)) {
+          rawInput.forEach(function (item) {
+            if (item && typeof item === "object") {
+              flat.push(defaultPlatform && !item.platform ? Object.assign({ platform: defaultPlatform }, item) : item);
+            }
+          });
+        } else if (typeof rawInput === "object") {
+          Object.entries(rawInput).forEach(function (pair) {
+            var key = pair[0];
+            var val = pair[1];
+            if (Array.isArray(val)) {
+              val.forEach(function (item) {
+                if (item && typeof item === "object") {
+                  flat.push(item.platform ? item : Object.assign({ platform: key }, item));
+                }
+              });
+            } else if (val && typeof val === "object") {
+              var copy = Object.assign({}, val);
+              if (!copy.id && !copy.post_id && !copy.artifact_id) copy.id = key;
+              if (defaultPlatform && !copy.platform) copy.platform = defaultPlatform;
+              flat.push(copy);
+            }
+          });
+        }
+        return flat.map(function (item, idx) {
+          var pid = String(item.platform || defaultPlatform || "zhihu");
+          var id = String(item.id || item.post_id || item.artifact_id || ("act_" + pid + "_" + idx));
+          return Object.assign({}, item, {
+            id: id,
+            platform: pid
+          });
+        });
+      }
+
+      function normalizeCuratedFeedbackList(rawInput, defaultPlatform) {
+        var list = normalizeList(rawInput, "id");
+        return list.map(function (item, idx) {
+          var cmt = (item.comment && typeof item.comment === "object") ? item.comment : null;
+          var pid = String((cmt && cmt.platform) || item.platform || defaultPlatform || "zhihu");
+          var rawRid = item.reply_id || (typeof item.id === "string" && item.id.indexOf("rpl_") === 0 ? item.id : "");
+          var replyId = rawRid ? String(rawRid) : "";
+          var commentId = String((cmt && cmt.id) || item.comment_id || replyId || ("cur_" + pid + "_" + idx));
+          var stableId = String(item.id || replyId || commentId);
+          return Object.assign({}, item, {
+            id: stableId,
+            reply_id: replyId,
+            comment_id: commentId,
+            platform: pid
+          });
+        });
+      }
+
+      function getCardKey(item) {
+        if (!item || typeof item !== "object") return "unknown";
+        var cmt = (item.comment && typeof item.comment === "object") ? item.comment : null;
+        return String(item.reply_id || (cmt && cmt.id) || item.comment_id || item.id || "unknown");
+      }
+
       function hydrateState(data, meta) {
         if (!data || typeof data !== "object") return;
         var info = meta || {};
+        var argPlatform = (info.toolArgs && typeof info.toolArgs.platform === "string" && PLATFORM_ORDER.indexOf(info.toolArgs.platform) >= 0)
+          ? info.toolArgs.platform
+          : "";
 
-        // Bare array support (e.g., direct list of ModelRouteConfig from cs_update_routes)
+        // Bare array support (e.g., ModelRouteConfig[] from cs_update_routes or curated items from cs_curate_valuable_feedback)
         if (Array.isArray(data)) {
           if (data.length && data[0] && data[0].capability) {
             var splitArr = splitRoutesAndEnsureDefaults(data);
             state.routes = splitArr.baseRoutes;
             state.extraPlatformRoutes = splitArr.platformOverrides;
             state.draftRoutes = state.routes.map(function (r) { return Object.assign({}, r); });
+          } else if (info.toolName === "cs_curate_valuable_feedback" || (data.length && data[0] && (data[0].why_valuable !== undefined || data[0].value_score !== undefined))) {
+            var normBareCurated = normalizeCuratedFeedbackList(data, argPlatform);
+            if (argPlatform) {
+              var keepOthers = state.curated_feedback.filter(function (c) { return Boolean(c && c.platform !== argPlatform); });
+              state.curated_feedback = normBareCurated.concat(keepOthers);
+            } else {
+              state.curated_feedback = normBareCurated;
+            }
           }
-          renderAll();
+          renderAll({ isBackgroundAuto: Boolean(info.isBackgroundAuto) });
           return;
         }
 
@@ -3105,10 +3752,22 @@
           data = Object.assign({}, data, data.dashboard);
         }
 
-        if (info.toolName === "cs_get_dashboard" || info.source === "bootstrap") {
-          state.contentIrFocusedByTool = false;
-          state.dashboardLoaded = true;
+        if (
+          info.toolName === "cs_get_dashboard" ||
+          info.toolName === "cs_sync_live_updates" ||
+          info.toolName === "cs_get_platform_feed" ||
+          info.source === "bootstrap"
+        ) {
+          if (info.toolName === "cs_get_dashboard" || info.source === "bootstrap") {
+            state.contentIrFocusedByTool = false;
+            state.dashboardLoaded = true;
+          }
+          state.lastSyncEpochMs = Date.now();
         }
+
+        var scopedPlatform = (typeof data.platform === "string" && PLATFORM_ORDER.indexOf(data.platform) >= 0)
+          ? data.platform
+          : argPlatform;
 
         // 1. CanonicalContentIR collections & single objects
         var rawContents = data.contents !== undefined ? data.contents : data.content_irs;
@@ -3138,7 +3797,7 @@
         if (data.artifacts !== undefined) {
           var incomingArts = normalizeList(data.artifacts, "id");
           adaptedCount += incomingArts.length;
-          if (info.toolName === "cs_adapt_content" || (rawContents === undefined && incomingArts.length)) {
+          if (info.toolName === "cs_adapt_content" || info.toolName === "cs_get_platform_feed" || (rawContents === undefined && incomingArts.length)) {
             incomingArts.forEach(function (a) {
               state.artifacts = upsertById(state.artifacts, a, "id");
             });
@@ -3177,17 +3836,36 @@
           state.lastEstimate = estObj;
         }
 
-        // 5. AccountMetrics
+        // 5. AccountMetrics (collections or single platform metric from cs_get_platform_feed)
         var rawMetrics = data.metrics !== undefined ? data.metrics : data.account_metrics;
         if (rawMetrics !== undefined) {
-          state.metrics = normalizeList(rawMetrics, "platform");
+          var normMetrics = normalizeList(rawMetrics, "platform");
+          if (info.toolName === "cs_get_platform_feed" && scopedPlatform) {
+            normMetrics.forEach(function (m) {
+              state.metrics = upsertById(state.metrics, m, "platform");
+            });
+          } else {
+            state.metrics = normMetrics;
+          }
           state.dashboardLoaded = true;
+        }
+        var singleMetric = data.metric || data.account_metric ||
+          ((data.platform && data.account_name !== undefined && data.followers !== undefined) ? data : null);
+        if (singleMetric && typeof singleMetric === "object" && singleMetric.platform) {
+          state.metrics = upsertById(state.metrics, singleMetric, "platform");
         }
 
         // 6. ReplyDraft collections & single objects (wrapped or direct)
-        var rawReplies = data.replies !== undefined ? data.replies : data.reply_drafts;
+        var rawReplies = data.replies !== undefined ? data.replies : (data.reply_drafts !== undefined ? data.reply_drafts : data.recent_replies);
         if (rawReplies !== undefined) {
-          state.replies = normalizeList(rawReplies, "id");
+          var normReplies = normalizeList(rawReplies, "id");
+          if (info.toolName === "cs_get_platform_feed" && scopedPlatform) {
+            normReplies.forEach(function (r) {
+              state.replies = upsertById(state.replies, r, "id");
+            });
+          } else {
+            state.replies = normReplies;
+          }
         }
 
         var singleReply = data.reply_draft || data.draft ||
@@ -3195,8 +3873,128 @@
           ((data.comment && typeof data.comment === "object" && data.priority && data.status) ? data : null);
         if (singleReply && typeof singleReply === "object" && singleReply.id) {
           state.replies = upsertById(state.replies, singleReply, "id");
-          if (info.toolName === "cs_decide_reply") {
+          var srCid = (singleReply.comment && singleReply.comment.id) ? String(singleReply.comment.id) : "";
+          if (singleReply.status) {
+            state.curated_feedback = state.curated_feedback.map(function (cf) {
+              if (!cf) return cf;
+              var cfCid = (cf.comment && cf.comment.id) || cf.comment_id || "";
+              if (cf.reply_id === singleReply.id || (srCid && cfCid === srCid)) {
+                return Object.assign({}, cf, { status: singleReply.status });
+              }
+              return cf;
+            });
+          }
+          if ((info.toolName === "cs_decide_reply" || info.toolName === "cs_send_direct_reply") && data.success !== false) {
             delete state.replyEdits[singleReply.id];
+            if (srCid) delete state.replyEdits[srCid];
+          }
+        }
+
+        // 6b. Post Activities (post_activities from dashboard, live sync, or cs_get_platform_feed)
+        var rawPostActs = data.post_activities !== undefined ? data.post_activities : data.activities;
+        if (rawPostActs !== undefined) {
+          var incomingActs = normalizePostActivitiesList(rawPostActs, scopedPlatform);
+          if (info.toolName === "cs_get_platform_feed" && scopedPlatform) {
+            var otherPlatActs = state.post_activities.filter(function (a) { return Boolean(a && a.platform !== scopedPlatform); });
+            state.post_activities = incomingActs.concat(otherPlatActs);
+          } else {
+            state.post_activities = incomingActs;
+          }
+        }
+
+        // 6c. AI High-Value Curated Feedback (curated_feedback from dashboard, live sync, or cs_curate_valuable_feedback)
+        var rawCurated = data.curated_feedback !== undefined
+          ? data.curated_feedback
+          : (data.curated_items !== undefined
+            ? data.curated_items
+            : (data.valuable_feedback !== undefined
+              ? data.valuable_feedback
+              : (data.feedback !== undefined
+                ? data.feedback
+                : (info.toolName === "cs_curate_valuable_feedback" && Array.isArray(data.items) ? data.items : undefined))));
+        if (rawCurated !== undefined) {
+          var incomingCurated = normalizeCuratedFeedbackList(rawCurated, scopedPlatform);
+          if ((info.toolName === "cs_get_platform_feed" || info.toolName === "cs_curate_valuable_feedback") && scopedPlatform) {
+            var otherCurated = state.curated_feedback.filter(function (c) { return Boolean(c && c.platform !== scopedPlatform); });
+            state.curated_feedback = incomingCurated.concat(otherCurated);
+          } else {
+            state.curated_feedback = incomingCurated;
+          }
+        }
+
+        // 6d. Live Sync Status & Recent Events (sync_status)
+        if (data.sync_status && typeof data.sync_status === "object") {
+          var incomingEvents = data.sync_status.recent_events !== undefined
+            ? asArray(data.sync_status.recent_events)
+            : asArray(state.sync_status.recent_events);
+          state.sync_status = Object.assign({}, state.sync_status, data.sync_status, {
+            recent_events: incomingEvents
+          });
+          if (data.sync_status.last_synced_at) {
+            var parsedSyncTs = Date.parse(String(data.sync_status.last_synced_at));
+            if (Number.isFinite(parsedSyncTs)) {
+              state.lastSyncEpochMs = parsedSyncTs;
+            }
+          }
+        } else if (Array.isArray(data.recent_events)) {
+          state.sync_status = Object.assign({}, state.sync_status, {
+            recent_events: data.recent_events
+          });
+        }
+
+        // 6e. Direct Reply Outcome (cs_send_direct_reply — strictly guarded on data.success !== false)
+        if (data.success !== false && (info.toolName === "cs_send_direct_reply" || (data.reply_text !== undefined && (data.reply_id || data.comment_id)))) {
+          var drReplyId = String(data.reply_id || (singleReply && singleReply.id) || "");
+          var drCommentId = String(data.comment_id || (singleReply && singleReply.comment && singleReply.comment.id) || "");
+          var drPlat = String(data.platform || (singleReply && singleReply.comment && singleReply.comment.platform) || "zhihu");
+          var drText = String(data.reply_text || (singleReply && singleReply.suggested_reply) || "");
+          var drStatus = String(data.status || (singleReply && singleReply.status) || "approved_sent");
+
+          state.replies = state.replies.map(function (r) {
+            if (!r) return r;
+            var rCid = (r.comment && r.comment.id) || "";
+            if ((drReplyId && r.id === drReplyId) || (drCommentId && rCid === drCommentId)) {
+              return Object.assign({}, r, {
+                status: drStatus === "sent" || drStatus === "direct_sent" ? "approved_sent" : drStatus,
+                suggested_reply: drText || r.suggested_reply
+              });
+            }
+            return r;
+          });
+
+          state.curated_feedback = state.curated_feedback.map(function (cf) {
+            if (!cf) return cf;
+            var cfCid = (cf.comment && cf.comment.id) || cf.comment_id || "";
+            var cfRid = cf.reply_id || "";
+            if ((drReplyId && cfRid === drReplyId) || (drCommentId && cfCid === drCommentId)) {
+              return Object.assign({}, cf, {
+                status: drStatus === "sent" || drStatus === "direct_sent" ? "approved_sent" : drStatus,
+                sent_reply_text: drText
+              });
+            }
+            return cf;
+          });
+
+          var receiptKey = drReplyId || drCommentId;
+          if (receiptKey) {
+            delete state.replyEdits[receiptKey];
+            if (drReplyId) delete state.replyEdits[drReplyId];
+            if (drCommentId) delete state.replyEdits[drCommentId];
+            if (drCommentId) delete state.replyEdits["cur:" + drCommentId];
+
+            var prevReceipt = state.directReplyReceipts[receiptKey] || {};
+            var studioLink = (isSafeHttpUrl(data.studio_url) ? data.studio_url : "") ||
+              (isSafeHttpUrl(data.destination) ? data.destination : "") ||
+              prevReceipt.studio_url ||
+              getPlatformStudioUrl(drPlat);
+            state.directReplyReceipts[receiptKey] = Object.assign({}, prevReceipt, {
+              sent: true,
+              reply_text: drText || prevReceipt.reply_text || "",
+              dispatch_mode: data.dispatch_mode || data.connector_mode || prevReceipt.dispatch_mode || resolveEffectiveConnectorMode(drPlat, null, getMetricForPlatform(drPlat)),
+              studio_url: studioLink,
+              message: data.message || prevReceipt.message || "已直接回复",
+              timestamp: data.timestamp || new Date().toISOString()
+            });
           }
         }
 
@@ -3281,7 +4079,7 @@
         if (info.toolName === "cs_adapt_content" && adaptedCount > 0 && !blockedByApproval) {
           switchTab("showcase");
         } else {
-          renderAll();
+          renderAll({ isBackgroundAuto: Boolean(info.isBackgroundAuto) });
         }
       }
 
@@ -3374,17 +4172,334 @@
         var artBadge = document.getElementById("nav-art-count");
         if (artBadge) artBadge.textContent = String(state.artifacts.length);
 
-        var pendingReplies = state.replies.filter(function (r) { return Boolean(r && r.status === "pending_review"); }).length;
+        var unified = buildUnifiedFeedbackItems();
+        var badgeCount = 0;
+        if (unified.length > 0) {
+          badgeCount = unified.filter(function (item) {
+            var isSent = Boolean((item.receipt && item.receipt.sent) || item.status === "approved_sent" || item.status === "auto_sent");
+            if (isSent || item.status === "ignored") return false;
+            return item.value_score >= state.minValueScore || item.priority === "critical_alert" || item.priority === "high_value";
+          }).length;
+        } else {
+          badgeCount = state.metrics.reduce(function (s, m) { return s + Number((m && m.pending_replies_count) || 0); }, 0);
+        }
         var repBadge = document.getElementById("nav-reply-count");
         if (repBadge) {
-          repBadge.textContent = String(pendingReplies);
-          repBadge.style.display = pendingReplies > 0 ? "inline-flex" : "none";
+          repBadge.textContent = String(badgeCount);
+          repBadge.style.display = badgeCount > 0 ? "inline-flex" : "none";
         }
       }
 
-      function renderAll() {
+      function getRecentSyncEvents() {
+        var rawEvents = asArray(state.sync_status && state.sync_status.recent_events);
+        if (rawEvents.length) {
+          return rawEvents.slice(0, 18).map(function (ev, idx) {
+            if (typeof ev === "string") {
+              return {
+                id: "ev_str_" + idx,
+                platform: "zhihu",
+                kind: "activity",
+                title: ev,
+                detail: "",
+                delta_text: "",
+                timestamp: state.sync_status.last_synced_at || ""
+              };
+            }
+            var pid = String(ev.platform || "zhihu");
+            var kind = String(ev.event_type || ev.kind || ev.type || (ev.likes_delta ? "likes" : "comment"));
+            var likesD = Number(ev.likes_delta || ev.delta_likes || (kind === "like" || kind === "likes" ? (ev.delta || ev.count || 0) : 0));
+            var cmtsD = Number(ev.comments_delta || ev.delta_comments || 0);
+            var deltaParts = [];
+            if (likesD > 0) deltaParts.push("+" + formatCompactNum(likesD) + " 赞");
+            if (cmtsD > 0) deltaParts.push("+" + formatCompactNum(cmtsD) + " 评");
+            if (!deltaParts.length && ev.delta_text) deltaParts.push(String(ev.delta_text));
+            return {
+              id: String(ev.id || ("ev_" + idx)),
+              platform: pid,
+              kind: kind,
+              title: String(ev.post_title || ev.title || ev.summary || ev.message || (getPlatformMeta(pid).name + " 实时互动更新")),
+              detail: String(ev.content || ev.comment_preview || ev.detail || (ev.author_name ? (ev.author_name + " 参与了互动") : "")),
+              author: String(ev.author_name || ev.author || ""),
+              delta_text: deltaParts.join(" · "),
+              timestamp: String(ev.timestamp || ev.created_at || state.sync_status.last_synced_at || "")
+            };
+          });
+        }
+
+        // Synthesize initial live events gracefully from latest replies & post_activities before manual sync
+        var fallbackEvents = [];
+        state.replies.slice(0, 6).forEach(function (r, idx) {
+          if (!r || !r.comment) return;
+          var c = r.comment;
+          fallbackEvents.push({
+            id: "syn_cmt_" + (r.id || idx),
+            platform: String(c.platform || "zhihu"),
+            kind: r.priority === "critical_alert" ? "alert" : "comment",
+            title: String(c.post_title || (getPlatformMeta(c.platform).name + " 最新评论")),
+            detail: (c.author_name ? (c.author_name + ": ") : "") + String(c.content || "").slice(0, 64),
+            author: String(c.author_name || ""),
+            delta_text: r.priority === "critical_alert" ? "高优预警" : "新评论",
+            timestamp: String(c.created_at || r.created_at || "")
+          });
+        });
+        state.post_activities.slice(0, 4).forEach(function (act, idx) {
+          if (!act) return;
+          var lDelta = Number(act.likes_delta || act.recent_likes_delta || 0);
+          if (lDelta > 0) {
+            fallbackEvents.push({
+              id: "syn_act_" + (act.id || idx),
+              platform: String(act.platform || "zhihu"),
+              kind: "likes",
+              title: String(act.title || act.post_title || "近期发布内容"),
+              detail: "实时赞同与互动热度上升",
+              author: "",
+              delta_text: "+" + formatCompactNum(lDelta) + " 赞",
+              timestamp: String(act.updated_at || "")
+            });
+          }
+        });
+        return fallbackEvents.slice(0, 10);
+      }
+
+      function renderLiveEventsPopover() {
+        var pop = document.getElementById("live-events-popover");
+        var trig = document.getElementById("live-status-trigger");
+        if (trig) {
+          trig.setAttribute("aria-expanded", state.liveEventsOpen ? "true" : "false");
+        }
+        if (!pop) return;
+        pop.classList.toggle("open", Boolean(state.liveEventsOpen));
+        if (!state.liveEventsOpen) return;
+
+        var events = getRecentSyncEvents();
+        var bodyHtml = !events.length
+          ? '<div class="empty-box" style="padding:22px 14px;font-size:12px;">' +
+              '<div style="margin-bottom:8px;">暂无最近实时动态记录，点击下方立即拉取八端最新点赞与评论。</div>' +
+              '<button type="button" class="btn btn-primary btn-sm" data-action="sync-live-now">🔄 立即同步八端动态</button>' +
+            "</div>"
+          : '<div class="live-events-list">' +
+              events.map(function (ev) {
+                var pMeta = getPlatformMeta(ev.platform);
+                var icon = ev.kind === "likes" || ev.kind === "like" ? "👍" : (ev.kind === "alert" ? "🚨" : "💬");
+                var targetMode = (ev.kind === "likes" || ev.kind === "like") ? "hub" : "inbox";
+                var rel = ev.timestamp ? formatRelativeTimeAgo(0, ev.timestamp) : "刚刚";
+                return (
+                  '<button type="button" class="live-event-row" data-action="jump-live-event" data-platform="' + escapeAttr(ev.platform) + '" data-dest="' + escapeAttr(targetMode) + '">' +
+                    '<div style="min-width:0;flex:1;">' +
+                      '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px;">' +
+                        '<span style="font-size:12px;">' + icon + "</span>" +
+                        '<span class="pill" style="padding:1px 6px;font-size:10.5px;font-weight:600;color:' + escapeAttr(pMeta.accent) + ';">' + escapeHtml(pMeta.name) + "</span>" +
+                        '<strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:175px;">' + escapeHtml(ev.title) + "</strong>" +
+                      "</div>" +
+                      (ev.detail ? '<div style="font-size:11.5px;color:var(--color-text-secondary);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;">' + escapeHtml(ev.detail) + "</div>" : "") +
+                    "</div>" +
+                    '<div style="text-align:right;flex-shrink:0;">' +
+                      (ev.delta_text ? '<div class="pill pill-success mono" style="padding:1px 6px;font-size:10.5px;">' + escapeHtml(ev.delta_text) + "</div>" : "") +
+                      '<div class="mono" style="font-size:10.5px;color:var(--color-text-muted);margin-top:3px;">' + escapeHtml(rel) + "</div>" +
+                    "</div>" +
+                  "</button>"
+                );
+              }).join("") +
+            "</div>";
+
+        pop.innerHTML =
+          '<div style="padding:10px 13px;border-bottom:1px solid var(--color-border-primary);display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--color-background-secondary);">' +
+            "<div>" +
+              '<strong style="font-size:12.5px;">八端最近实时动态流</strong>' +
+              '<div style="font-size:11px;color:var(--color-text-muted);">点击任意动态直达对应平台全景或精选回复</div>' +
+            "</div>" +
+            '<button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px;" data-action="sync-live-now">🔄 刷新</button>' +
+          "</div>" +
+          bodyHtml;
+      }
+
+      function updateLiveSyncBarDom() {
+        var dot = document.getElementById("live-pulse-dot");
+        var relEl = document.getElementById("live-sync-reltime");
+        var badgeEl = document.getElementById("live-event-count");
+        var syncBtn = document.getElementById("btn-sync-now");
+        var selEl = document.getElementById("auto-refresh-select");
+
+        if (dot) {
+          dot.classList.toggle("syncing", Boolean(state.isSyncingLive));
+          dot.classList.toggle("paused", Boolean(!state.isSyncingLive && state.autoRefreshPausedByHidden));
+        }
+
+        if (relEl) {
+          if (state.isSyncingLive) {
+            relEl.textContent = "正在同步八端动态…";
+          } else {
+            var ago = formatRelativeTimeAgo(state.lastSyncEpochMs, state.sync_status && state.sync_status.last_synced_at);
+            relEl.textContent = "上次同步: " + ago + (state.autoRefreshPausedByHidden ? " (已暂停)" : "");
+          }
+        }
+
+        var events = getRecentSyncEvents();
+        if (badgeEl) {
+          badgeEl.textContent = String(events.length);
+          badgeEl.style.display = events.length > 0 ? "inline-flex" : "none";
+        }
+
+        if (syncBtn) {
+          syncBtn.classList.toggle("syncing", Boolean(state.isSyncingLive));
+          syncBtn.disabled = Boolean(state.isSyncingLive);
+        }
+
+        if (selEl && String(selEl.value) !== String(state.autoRefreshSeconds)) {
+          selEl.value = String(state.autoRefreshSeconds);
+        }
+
+        renderLiveEventsPopover();
+      }
+
+      async function runLiveSync(options) {
+        var opts = options || {};
+        if (state.isSyncingLive || state.isTornDown) return;
+
+        var prevLikes = state.metrics.reduce(function (s, m) { return s + Number((m && m.total_likes_30d) || 0); }, 0);
+        var prevMetricCmts = state.metrics.reduce(function (s, m) { return s + Number((m && m.total_comments_30d) || 0); }, 0);
+        var prevRepliesCount = state.replies.length;
+
+        state.isSyncingLive = true;
+        updateLiveSyncBarDom();
+
+        try {
+          var syncArgs = { simulate_live_events: true };
+          if (opts.platforms && Array.isArray(opts.platforms) && opts.platforms.length) {
+            syncArgs.platforms = opts.platforms;
+          }
+          var res = await bridge.callTool("cs_sync_live_updates", syncArgs, {
+            silent: Boolean(opts.silent),
+            isBackgroundAuto: Boolean(opts.isAuto)
+          });
+          state.lastSyncEpochMs = Date.now();
+
+          if (!opts.silent) {
+            var syncObj = (res && res.sync_status && typeof res.sync_status === "object") ? res.sync_status : (res || {});
+            var deltaObj = (res && (res.deltas || res.delta) && typeof (res.deltas || res.delta) === "object") ? (res.deltas || res.delta) : {};
+            var rawLikesDelta = syncObj.likes_delta !== undefined ? syncObj.likes_delta
+              : (syncObj.total_likes_delta !== undefined ? syncObj.total_likes_delta
+                : (syncObj.new_likes_count !== undefined ? syncObj.new_likes_count
+                  : (deltaObj.likes_delta !== undefined ? deltaObj.likes_delta
+                    : (res && res.likes_delta !== undefined ? res.likes_delta : (res && res.total_likes_delta)))));
+            var rawCmtsDelta = syncObj.new_comments_count !== undefined ? syncObj.new_comments_count
+              : (syncObj.comments_delta !== undefined ? syncObj.comments_delta
+                : (syncObj.total_comments_delta !== undefined ? syncObj.total_comments_delta
+                  : (Array.isArray(syncObj.new_comments) ? syncObj.new_comments.length
+                    : (deltaObj.comments_delta !== undefined ? deltaObj.comments_delta
+                      : (res && res.new_comments_count !== undefined ? res.new_comments_count
+                        : (res && res.comments_delta !== undefined ? res.comments_delta
+                          : (res && Array.isArray(res.new_comments) ? res.new_comments.length : undefined)))))));
+
+            var afterLikes = state.metrics.reduce(function (s, m) { return s + Number((m && m.total_likes_30d) || 0); }, 0);
+            var afterMetricCmts = state.metrics.reduce(function (s, m) { return s + Number((m && m.total_comments_30d) || 0); }, 0);
+
+            var likesDelta = rawLikesDelta !== undefined && rawLikesDelta !== null
+              ? Number(rawLikesDelta)
+              : Math.max(0, afterLikes - prevLikes);
+            var cmtsDelta = rawCmtsDelta !== undefined && rawCmtsDelta !== null
+              ? Number(rawCmtsDelta)
+              : Math.max(0, state.replies.length - prevRepliesCount, afterMetricCmts - prevMetricCmts);
+
+            if (!Number.isFinite(likesDelta)) likesDelta = 0;
+            if (!Number.isFinite(cmtsDelta)) cmtsDelta = 0;
+
+            var summaryMsg = (res && typeof res.summary === "string" && res.summary.trim())
+              ? res.summary.trim()
+              : ("已同步最新动态：+" + formatCompactNum(likesDelta) + " 点赞 · +" + formatCompactNum(cmtsDelta) + " 条新评论");
+            showToast(summaryMsg);
+          }
+        } catch (err) {
+          if (!opts.silent) {
+            showToast("实时同步提示: " + err.message, true);
+          }
+        } finally {
+          state.isSyncingLive = false;
+          updateLiveSyncBarDom();
+        }
+      }
+
+      var isImeComposing = false;
+
+      function renderWithPreservedFocus(root, htmlString) {
+        if (!root) return;
+        var active = typeof document !== "undefined" ? document.activeElement : null;
+        var restoreSpec = null;
+        if (active && root.contains(active)) {
+          var cardKey = active.getAttribute ? active.getAttribute("data-card-key") : "";
+          var dataCap = active.getAttribute ? active.getAttribute("data-cap") : "";
+          var routeCls = "";
+          if (active.classList) {
+            ["route-model-custom", "route-fallback", "route-temperature", "route-max-cost", "route-provider", "route-model-preset"].forEach(function (cn) {
+              if (active.classList.contains(cn)) routeCls = cn;
+            });
+          }
+          var elemId = active.id || "";
+          if (cardKey || elemId || (dataCap && routeCls)) {
+            restoreSpec = {
+              cardKey: cardKey || "",
+              id: elemId,
+              dataCap: dataCap || "",
+              routeCls: routeCls,
+              start: typeof active.selectionStart === "number" ? active.selectionStart : null,
+              end: typeof active.selectionEnd === "number" ? active.selectionEnd : null
+            };
+          }
+        }
+        root.innerHTML = htmlString;
+        if (restoreSpec) {
+          var nextEl = restoreSpec.id ? document.getElementById(restoreSpec.id) : null;
+          if (!nextEl && restoreSpec.cardKey) {
+            var boxes = root.querySelectorAll(".reply-edit-box");
+            for (var i = 0; i < boxes.length; i++) {
+              if (boxes[i].getAttribute("data-card-key") === restoreSpec.cardKey) {
+                nextEl = boxes[i];
+                break;
+              }
+            }
+          }
+          if (!nextEl && restoreSpec.dataCap && restoreSpec.routeCls) {
+            var routeInputs = root.querySelectorAll("." + restoreSpec.routeCls);
+            for (var ri = 0; ri < routeInputs.length; ri++) {
+              if (routeInputs[ri].getAttribute("data-cap") === restoreSpec.dataCap) {
+                nextEl = routeInputs[ri];
+                break;
+              }
+            }
+          }
+          if (nextEl && typeof nextEl.focus === "function") {
+            try {
+              nextEl.focus({ preventScroll: true });
+              if (restoreSpec.start !== null && typeof nextEl.setSelectionRange === "function") {
+                var maxLen = (nextEl.value || "").length;
+                nextEl.setSelectionRange(Math.min(restoreSpec.start, maxLen), Math.min(restoreSpec.end !== null ? restoreSpec.end : restoreSpec.start, maxLen));
+              }
+            } catch (_) {}
+          }
+        }
+      }
+
+      function hasPlayingMediaInShowcase() {
+        var sc = document.getElementById("ws-showcase");
+        if (!sc) return false;
+        var medias = sc.querySelectorAll("audio, video");
+        for (var i = 0; i < medias.length; i++) {
+          if (!medias[i].paused && !medias[i].ended) return true;
+        }
+        return false;
+      }
+
+      function renderAll(options) {
+        var opts = options || {};
+        syncOsShortcutHints();
         updateTopCounters();
-        renderShowcase();
+        updateLiveSyncBarDom();
+        if (opts.isBackgroundAuto && isImeComposing) {
+          return;
+        }
+        if (!(opts.isBackgroundAuto && hasPlayingMediaInShowcase())) {
+          renderShowcase();
+        }
         renderComposerControls();
         renderAnalytics();
         renderInboxAndPersonas();
@@ -3532,6 +4647,7 @@
                 "</div>" +
                 '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
                   '<button type="button" class="btn btn-sm" style="flex:1;" data-action="open-single-preview" data-platform="' + escapeAttr(pid) + '">深度预览</button>' +
+                  '<button type="button" class="btn btn-sm btn-soft" data-action="open-platform-hub" data-platform="' + escapeAttr(pid) + '" title="查看该平台内容表现与最新评论互动全景">平台全景</button>' +
                   '<button type="button" class="btn btn-sm" data-action="copy-artifact" data-id="' + escapeAttr(art.id) + '">复制</button>' +
                   '<button type="button" class="btn btn-sm btn-primary" data-action="publish-artifact" data-id="' + escapeAttr(art.id) + '">发布/导出</button>' +
                 "</div>" +
@@ -3560,7 +4676,10 @@
               "<span>30日阅读/播放 <strong>" + formatCompactNum(metric.total_views_30d) + "</strong></span>" +
               "<span>互动 <strong>" + formatCompactNum((metric.total_likes_30d || 0) + (metric.total_comments_30d || 0)) + "</strong></span>" +
             "</div>" +
-            '<button type="button" class="btn btn-sm" data-action="switch-tab" data-tab="analytics">查阅八端完整账户数据 →</button>' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+              '<button type="button" class="btn btn-sm btn-soft" data-action="open-platform-hub" data-platform="' + escapeAttr(pid) + '">查看平台全景 / 最新互动 →</button>' +
+              '<button type="button" class="btn btn-sm" data-action="switch-tab" data-tab="analytics">八端总览</button>' +
+            "</div>" +
           "</div>";
 
         if (!art) {
@@ -4217,7 +5336,7 @@
         var lineItems = est ? asArray(est.items) : [];
         if (lineItems.length) {
           breakdownHtml =
-            '<div style="margin:12px 0;max-height:190px;overflow-y:auto;border:1px solid var(--color-border-primary);border-radius:6px;">' +
+            '<div style="margin:12px 0;max-height:190px;overflow-y:auto;overflow-x:auto;border:1px solid var(--color-border-primary);border-radius:6px;">' +
               '<table class="clean-table" style="font-size:11.8px;">' +
                 "<thead><tr><th>步骤 / 平台</th><th>模型</th><th>预估费用</th></tr></thead>" +
                 "<tbody>" +
@@ -4283,10 +5402,693 @@
           "</div>";
       }
 
-      /* ---------------- Workspace 3: 全域账户数据 (Analytics) ---------------- */
+      /* ---------------- Unified Feedback Scoring, Post Activities & Direct Reply Helpers ---------------- */
+      function deriveFeedbackValueMeta(rawItem) {
+        var cmt = (rawItem && rawItem.comment && typeof rawItem.comment === "object") ? rawItem.comment : {};
+        var content = String(cmt.content || rawItem.comment_text || rawItem.content || "");
+        var priority = String(rawItem.priority || "routine_safe");
+        var reasonRaw = String(rawItem.triage_reason || "");
+        var likes = Number((cmt.likes !== undefined ? cmt.likes : rawItem.likes) || 0);
+        var riskScore = Number(rawItem.risk_score || 0);
+
+        var rawScoreVal = rawItem.value_score;
+        var hasExplicitScore = rawScoreVal !== undefined && rawScoreVal !== null && String(rawScoreVal).trim() !== "" && Number.isFinite(Number(rawScoreVal));
+        var score = hasExplicitScore ? Math.max(0, Math.min(100, Math.round(Number(rawScoreVal)))) : 68;
+
+        var isBiz = /business|合作|商务|赞助|投放|转载|授权|约稿|播客连线|collab|sponsor|partnership/i.test(content + " " + reasonRaw + " " + (rawItem.value_category || ""));
+        var isTech = /[\?？]|请问|如何|怎么|为什么|代码|架构|复现|模型|成本|延迟|报错|Error|MCP|IR|TTS|API|why|how/i.test(content);
+        var isSuggestion = /建议|希望|能不能|如果能|下一期|期待|feature|suggest|能不能加|体验/i.test(content);
+        var isRisk = priority === "critical_alert" || riskScore >= 0.55;
+
+        if (!hasExplicitScore) {
+          if (isBiz) score = 95;
+          else if (isRisk) score = 91;
+          else if (priority === "high_value" || isTech) score = Math.min(96, 86 + Math.min(8, Math.floor(likes / 6)));
+          else if (isSuggestion) score = Math.min(92, 83 + Math.min(7, Math.floor(likes / 8)));
+          else if (priority === "low_noise") score = 32;
+          else score = Math.min(82, 64 + Math.min(14, Math.floor(likes / 5)));
+        }
+
+        var catRaw = String(rawItem.value_category || rawItem.category_label || "").trim();
+        var catMap = {
+          technical_question: "深度技术提问",
+          deep_question: "深度技术提问",
+          tech_question: "深度技术提问",
+          product_suggestion: "产品与内容建议",
+          content_suggestion: "产品与内容建议",
+          suggestion: "产品与内容建议",
+          business_lead: "商务与合作线索",
+          business_inquiry: "商务与合作线索",
+          collaboration: "商务与合作线索",
+          pr_risk: "高优争议预警",
+          critical_alert: "高优争议预警",
+          risk_alert: "高优争议预警",
+          high_resonance: "高共鸣读者互动",
+          community_resonance: "高共鸣读者互动"
+        };
+
+        var categoryText = catMap[catRaw.toLowerCase()] || (catRaw && !/^[a-z0-9_-]+$/i.test(catRaw) ? catRaw : "");
+        var icon = "✨";
+        var tierCls = "tier-good";
+
+        if (isBiz || /商务|合作/.test(categoryText)) {
+          icon = "🤝";
+          tierCls = "tier-biz";
+          if (!categoryText) categoryText = "商务与合作线索";
+        } else if (isRisk || /预警|风险|争议/.test(categoryText)) {
+          icon = "🚨";
+          tierCls = "tier-top";
+          if (!categoryText) categoryText = "高优风险与反馈预警";
+        } else if (isTech || priority === "high_value" || /技术|提问/.test(categoryText)) {
+          icon = "🔥";
+          tierCls = score >= 90 ? "tier-top" : "tier-high";
+          if (!categoryText) categoryText = "深度技术提问";
+        } else if (isSuggestion || /建议|产品/.test(categoryText)) {
+          icon = "💡";
+          tierCls = "tier-high";
+          if (!categoryText) categoryText = "产品与内容建议";
+        } else {
+          icon = score >= 85 ? "🔥" : "✨";
+          tierCls = score >= 80 ? "tier-high" : "tier-good";
+          if (!categoryText) categoryText = "高共鸣读者互动";
+        }
+
+        var whyValuable = String(rawItem.why_valuable || rawItem.curation_reason || "").trim();
+        if (!whyValuable) {
+          if (isBiz) {
+            whyValuable = "包含明确合作/授权合作意向，及时建立直接沟通可转化为高价值创作者合作机会。";
+          } else if (isRisk) {
+            whyValuable = "涉及敏感质疑或潜在体验争议，第一时间专业坦诚回应可有效稳固社区口碑。";
+          } else if (isTech || priority === "high_value") {
+            whyValuable = "直击核心工程实现细节，高质量公开解答可沉淀为评论区置顶补充并拉升长尾收藏率。";
+          } else if (isSuggestion) {
+            whyValuable = "读者主动贡献选题与体验改进灵感，正向回应能显著激发核心订阅者的二创与追更粘性。";
+          } else {
+            whyValuable = (reasonRaw && !/^[a-z0-9_:-]+$/i.test(reasonRaw))
+              ? reasonRaw
+              : "高友善度真实读者共鸣反馈" + (likes > 0 ? ("（已获 " + likes + " 赞同）") : "") + "，适合保持平台人设温度互动。";
+          }
+        }
+
+        return {
+          score: score,
+          icon: icon,
+          categoryText: categoryText,
+          pillLabel: icon + " " + score + "分 · " + categoryText,
+          tierCls: tierCls,
+          whyValuable: whyValuable
+        };
+      }
+
+      function buildUnifiedFeedbackItems() {
+        var byKey = {};
+        var orderedKeys = [];
+
+        function isTerminalStatus(st) {
+          return st === "ignored" || st === "approved_sent" || st === "auto_sent";
+        }
+
+        function registerItem(source, isFromCurated) {
+          if (!source || typeof source !== "object") return;
+          var cmt = (source.comment && typeof source.comment === "object") ? source.comment : {};
+          var replyId = String(source.reply_id || (!isFromCurated ? source.id : "") || "");
+          var commentId = String(cmt.id || source.comment_id || replyId || "");
+          var matchKey = "";
+          var existing = null;
+
+          if (replyId && byKey[replyId]) {
+            matchKey = replyId;
+            existing = byKey[replyId];
+          } else if (commentId) {
+            var altKey = orderedKeys.find(function (k) {
+              return byKey[k] && byKey[k].comment_id === commentId;
+            });
+            if (altKey) {
+              matchKey = altKey;
+              existing = byKey[altKey];
+            }
+          }
+          if (!matchKey) {
+            matchKey = replyId || (isFromCurated ? ("cur:" + (commentId || source.id || orderedKeys.length)) : (commentId || String(source.id || "")));
+          }
+          if (!matchKey) return;
+
+          var mergedRaw = existing ? Object.assign({}, existing._raw, source) : Object.assign({}, source);
+          if (existing && existing._raw) {
+            if (!isFromCurated || existing._raw.id) {
+              mergedRaw.id = existing._raw.id || mergedRaw.id;
+            }
+            if (existing._raw.comment && cmt) {
+              mergedRaw.comment = Object.assign({}, existing._raw.comment, cmt);
+            }
+          }
+          var mergedCmt = (mergedRaw.comment && typeof mergedRaw.comment === "object") ? mergedRaw.comment : {};
+          var pid = String(mergedCmt.platform || mergedRaw.platform || "zhihu");
+          var finalReplyId = String((existing && existing.reply_id) || replyId || "");
+          var finalCommentId = String((existing && existing.comment_id) || mergedCmt.id || mergedRaw.comment_id || finalReplyId || source.id || "");
+          var cardKey = finalReplyId || matchKey;
+          var receipt = state.directReplyReceipts[cardKey] ||
+            (finalReplyId && state.directReplyReceipts[finalReplyId]) ||
+            (finalCommentId && state.directReplyReceipts[finalCommentId]) ||
+            null;
+
+          var valueMeta = deriveFeedbackValueMeta(mergedRaw);
+          var prevStatus = existing ? existing.status : "";
+          var incomingStatus = String(mergedRaw.status || "");
+          var resolvedStatus = "pending_review";
+          if (receipt && receipt.sent) {
+            resolvedStatus = "approved_sent";
+          } else if (isTerminalStatus(prevStatus) && !isTerminalStatus(incomingStatus)) {
+            resolvedStatus = prevStatus;
+          } else {
+            resolvedStatus = incomingStatus || prevStatus || "pending_review";
+          }
+
+          var norm = {
+            _raw: mergedRaw,
+            card_key: cardKey,
+            reply_id: finalReplyId,
+            comment_id: finalCommentId,
+            platform: pid,
+            post_title: String(mergedCmt.post_title || mergedRaw.post_title || ""),
+            author_name: String(mergedCmt.author_name || mergedRaw.author_name || "热心读者"),
+            author_handle: String(mergedCmt.author_handle || mergedRaw.author_handle || ""),
+            content: String(mergedCmt.content || mergedRaw.comment_text || mergedRaw.content || ""),
+            likes: Number((mergedCmt.likes !== undefined ? mergedCmt.likes : mergedRaw.likes) || 0),
+            created_at: String(mergedCmt.created_at || mergedRaw.created_at || ""),
+            priority: String(mergedRaw.priority || (existing && existing.priority) || "routine_safe"),
+            sentiment_score: (mergedRaw.sentiment_score !== undefined && mergedRaw.sentiment_score !== null) ? Number(mergedRaw.sentiment_score) : 0.6,
+            risk_score: (mergedRaw.risk_score !== undefined && mergedRaw.risk_score !== null) ? Number(mergedRaw.risk_score) : 0.0,
+            triage_reason: String(mergedRaw.triage_reason || (existing && existing.triage_reason) || ""),
+            should_notify_creator: Boolean(mergedRaw.should_notify_creator || (existing && existing.should_notify_creator)),
+            suggested_reply: String(mergedRaw.suggested_reply || (existing && existing.suggested_reply) || ""),
+            alternative_reply: String(mergedRaw.alternative_reply || (existing && existing.alternative_reply) || ""),
+            sent_reply_text: String((receipt && receipt.reply_text) || mergedRaw.sent_reply_text || mergedRaw.final_reply || mergedRaw.suggested_reply || ""),
+            status: resolvedStatus,
+            model_used: String(mergedRaw.model_used || (existing && existing.model_used) || ""),
+            is_curated: Boolean(isFromCurated || (existing && existing.is_curated)),
+            value_score: valueMeta.score,
+            value_icon: valueMeta.icon,
+            value_category: valueMeta.categoryText,
+            value_pill_label: valueMeta.pillLabel,
+            value_tier_cls: valueMeta.tierCls,
+            why_valuable: valueMeta.whyValuable,
+            receipt: receipt
+          };
+
+          if (!byKey[matchKey]) {
+            orderedKeys.push(matchKey);
+          }
+          byKey[matchKey] = norm;
+        }
+
+        state.replies.forEach(function (r) { registerItem(r, false); });
+        state.curated_feedback.forEach(function (cf) { registerItem(cf, true); });
+
+        return orderedKeys.map(function (k) { return byKey[k]; });
+      }
+
+      function getPostActivitiesForPlatform(pid) {
+        var platArts = state.artifacts.filter(function (a) { return Boolean(a && a.platform === pid); });
+        var explicit = state.post_activities.filter(function (a) {
+          return Boolean(a && a.platform === pid);
+        });
+        if (explicit.length) {
+          return explicit.map(function (act, idx) {
+            var actTitle = String(act.title || act.post_title || "未命名平台内容");
+            var actArtId = String(act.artifact_id || "");
+            var matchedArt = platArts.find(function (a) {
+              return (actArtId && a.id === actArtId) || (a.title && a.title === actTitle);
+            }) || null;
+            return {
+              id: String(act.id || act.post_id || actArtId || ("act_" + pid + "_" + idx)),
+              content_id: String(act.content_id || (matchedArt && matchedArt.content_id) || ""),
+              artifact_id: actArtId || String((matchedArt && matchedArt.id) || ""),
+              platform: pid,
+              title: actTitle,
+              status: String(act.status || act.publish_status || "published"),
+              views: Number(act.views !== undefined ? act.views : (act.views_count !== undefined ? act.views_count : (act.reads || 0))),
+              views_delta: Number(act.views_delta || act.recent_views_delta || 0),
+              likes: Number(act.likes !== undefined ? act.likes : (act.likes_count || 0)),
+              likes_delta: Number(act.likes_delta || act.recent_likes_delta || 0),
+              favorites: Number(act.favorites !== undefined ? act.favorites : (act.bookmarks !== undefined ? act.bookmarks : (act.saves || act.collects || 0))),
+              comments: Number(act.comments !== undefined ? act.comments : (act.comments_count || 0)),
+              comments_delta: Number(act.comments_delta || act.recent_comments_delta || 0),
+              external_url: String(act.external_url || act.url || act.external_url_or_path || ""),
+              updated_at: String(act.updated_at || act.published_at || "")
+            };
+          });
+        }
+
+        // Synthesize from platform artifacts & account metrics when post_activities hasn't hydrated yet
+        var metric = getMetricForPlatform(pid);
+        var platCmts = state.replies.filter(function (r) { return Boolean(r && r.comment && r.comment.platform === pid); });
+
+        if (platArts.length) {
+          var count = platArts.length;
+          return platArts.map(function (art, idx) {
+            var weight = idx === 0 ? Math.max(0.55, 1 / count) : Math.max(0.15, (1 - 0.55) / Math.max(1, count - 1));
+            var baseViews = Math.round(Number(metric.total_views_30d || 0) * weight);
+            var baseLikes = Math.round(Number(metric.total_likes_30d || 0) * weight);
+            var matchedCmts = platCmts.filter(function (r) { return r.comment && r.comment.post_title === art.title; }).length;
+            var baseCmts = Math.max(matchedCmts, Math.round(Number(metric.total_comments_30d || 0) * weight));
+            return {
+              id: String(art.id || ("art_act_" + idx)),
+              content_id: String(art.content_id || ""),
+              artifact_id: String(art.id || ""),
+              platform: pid,
+              title: String(art.title || "未命名适配内容"),
+              status: String(art.publish_status || "ready"),
+              views: baseViews,
+              views_delta: 0,
+              likes: baseLikes,
+              likes_delta: 0,
+              favorites: Math.round(baseLikes * 0.42),
+              comments: baseCmts,
+              comments_delta: 0,
+              external_url: isSafeHttpUrl(art.external_url_or_path) ? art.external_url_or_path : "",
+              updated_at: String(art.created_at || metric.updated_at || "")
+            };
+          });
+        }
+
+        if (metric.top_recent_post && metric.top_recent_post !== "—") {
+          return [{
+            id: "top_" + pid,
+            content_id: state.selectedContentId || "",
+            artifact_id: "",
+            platform: pid,
+            title: String(metric.top_recent_post),
+            status: "published",
+            views: Number(metric.total_views_30d || 0),
+            views_delta: 0,
+            likes: Number(metric.total_likes_30d || 0),
+            likes_delta: 0,
+            favorites: Math.round(Number(metric.total_likes_30d || 0) * 0.38),
+            comments: Math.max(platCmts.length, Number(metric.total_comments_30d || 0)),
+            comments_delta: 0,
+            external_url: "",
+            updated_at: String(metric.updated_at || "")
+          }];
+        }
+        return [];
+      }
+
+      function renderFeedbackCardHtml(item, options) {
+        var opts = options || {};
+        var pMeta = getPlatformMeta(item.platform);
+        var cardKey = item.card_key;
+        var editEntry = state.replyEdits[cardKey] || {
+          variant: "A",
+          text: item.suggested_reply || ""
+        };
+        var receipt = item.receipt;
+        var isReplied = Boolean((receipt && receipt.sent) || item.status === "approved_sent" || item.status === "auto_sent");
+        var isIgnored = item.status === "ignored" && !(receipt && receipt.sent);
+        var relTime = item.created_at ? formatRelativeTimeAgo(0, item.created_at) : "刚刚";
+        var shortcutLabel = formatDirectReplyShortcutHint();
+
+        var statusBadge = "";
+        if (receipt && receipt.sent) {
+          statusBadge = '<span class="pill pill-success">已直接回复 ✓</span>';
+        } else if (item.status === "auto_sent") {
+          statusBadge = '<span class="pill pill-brand">🤖 Agent自动回复 ✓</span>';
+        } else if (item.status === "approved_sent") {
+          statusBadge = '<span class="pill pill-success">✓ 已挑选并回复</span>';
+        } else if (isIgnored) {
+          statusBadge = '<span class="pill">已忽略</span>';
+        } else {
+          statusBadge = '<span class="pill pill-warning">待回复</span>';
+        }
+
+        var receiptBanner = "";
+        if (isReplied) {
+          var effMode = (receipt && receipt.dispatch_mode) || resolveEffectiveConnectorMode(item.platform, null, getMetricForPlatform(item.platform));
+          var connInfo = CONNECTOR_LABELS[effMode] || CONNECTOR_LABELS.export_bundle;
+          var studioUrl = (receipt && isSafeHttpUrl(receipt.studio_url)) ? receipt.studio_url : getPlatformStudioUrl(item.platform);
+          var modeNote = effMode === "official_api"
+            ? "API直连已投递"
+            : (effMode === "external_mcp" ? "外部MCP桥接已投递" : ("本地" + connInfo.text + " · 已备妥剪贴板文本"));
+          var sentBody = (receipt && receipt.reply_text) || item.sent_reply_text || editEntry.text;
+          receiptBanner =
+            '<div class="direct-reply-receipt">' +
+              '<div style="min-width:0;flex:1;">' +
+                '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                  '<strong style="color:var(--color-success);">已直接回复 ✓</strong>' +
+                  '<span class="pill ' + connInfo.cls + '">' + escapeHtml(modeNote) + "</span>" +
+                  (receipt && receipt.copied ? '<span class="pill">📋 已自动复制</span>' : "") +
+                "</div>" +
+                (sentBody ? '<div style="margin-top:4px;font-size:12px;color:var(--color-text-primary);word-break:break-word;">回复内容：' + escapeHtml(sentBody) + "</div>" : "") +
+              "</div>" +
+              '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                (sentBody ? '<button type="button" class="btn btn-sm" data-action="copy-raw-text" data-copy="' + escapeAttr(sentBody) + '">复制回复</button>' : "") +
+                (isSafeHttpUrl(studioUrl) ? '<button type="button" class="btn btn-sm" data-action="open-ext-url" data-url="' + escapeAttr(studioUrl) + '">打开对应平台后台 ↗</button>' : "") +
+              "</div>" +
+            "</div>";
+        }
+
+        var inlineReplyBox = opts.compactHistoryOnly && isReplied
+          ? ""
+          : '<div class="direct-reply-workspace">' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:6px;">' +
+                '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' +
+                  '<span style="font-size:11.5px;font-weight:600;color:var(--color-text-secondary);">原地直接回复：</span>' +
+                  '<button type="button" class="btn btn-sm' + (editEntry.variant === "A" ? " btn-soft" : "") + '" style="padding:2px 8px;font-size:11px;" data-action="fill-reply-draft" data-variant="A" data-key="' + escapeAttr(cardKey) + '">AI人设拟稿 A</button>' +
+                  (item.alternative_reply
+                    ? '<button type="button" class="btn btn-sm' + (editEntry.variant === "B" ? " btn-soft" : "") + '" style="padding:2px 8px;font-size:11px;" data-action="fill-reply-draft" data-variant="B" data-key="' + escapeAttr(cardKey) + '">备选拟稿 B</button>'
+                    : "") +
+                  '<button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px;" data-action="fill-reply-draft" data-variant="clear" data-key="' + escapeAttr(cardKey) + '">清空手写</button>' +
+                "</div>" +
+                '<span class="kbd-hint" style="display:inline-flex;">' + escapeHtml(shortcutLabel) + "</span>" +
+              "</div>" +
+              '<textarea class="textarea reply-edit-box" style="min-height:66px;font-size:12.8px;" placeholder="输入直接回复内容（支持 ' + escapeAttr(shortcutLabel) + ' 一键发送）…" data-card-key="' + escapeAttr(cardKey) + '" data-reply-id="' + escapeAttr(item.reply_id) + '" data-comment-id="' + escapeAttr(item.comment_id) + '" data-platform="' + escapeAttr(item.platform) + '">' + escapeHtml(editEntry.text) + "</textarea>" +
+              '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;flex-wrap:wrap;">' +
+                '<span style="font-size:11px;color:var(--color-text-muted);">' +
+                  (item.model_used ? ('拟稿模型: <code class="mono">' + escapeHtml(item.model_used) + "</code>") : "按平台受众人设语感定制") +
+                "</span>" +
+                '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                  (item.reply_id && !isReplied
+                    ? '<button type="button" class="btn btn-sm" data-action="decide-reply" data-decision="ignore" data-id="' + escapeAttr(item.reply_id) + '" data-key="' + escapeAttr(cardKey) + '">忽略</button>'
+                    : "") +
+                  '<button type="button" class="btn btn-sm btn-brand" data-action="send-direct-reply" data-key="' + escapeAttr(cardKey) + '" data-reply-id="' + escapeAttr(item.reply_id) + '" data-comment-id="' + escapeAttr(item.comment_id) + '" data-platform="' + escapeAttr(item.platform) + '">' +
+                    (isReplied ? "🚀 再次更新回复" : "🚀 直接回复") +
+                  "</button>" +
+                "</div>" +
+              "</div>" +
+            "</div>";
+
+        return (
+          '<div class="reply-card">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">' +
+              '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">' +
+                (!opts.hidePlatformBadge
+                  ? '<button type="button" class="pill" style="cursor:pointer;font-weight:650;color:' + escapeAttr(pMeta.accent) + ';" title="打开该平台全景视图" data-action="open-platform-hub" data-platform="' + escapeAttr(item.platform) + '">' + escapeHtml(pMeta.name) + "</button>"
+                  : "") +
+                '<span class="value-score-pill ' + escapeAttr(item.value_tier_cls) + '">' + escapeHtml(item.value_pill_label) + "</span>" +
+                "<strong>" + escapeHtml(item.author_name) + "</strong>" +
+                (item.author_handle ? '<span class="mono" style="font-size:11px;color:var(--color-text-muted);">' + escapeHtml(item.author_handle) + "</span>" : "") +
+                '<span style="font-size:11.5px;color:var(--color-text-secondary);">👍 ' + formatCompactNum(item.likes) + "</span>" +
+                '<span class="mono" style="font-size:11px;color:var(--color-text-muted);">' + escapeHtml(relTime) + "</span>" +
+              "</div>" +
+              '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' +
+                statusBadge +
+              "</div>" +
+            "</div>" +
+
+            (item.post_title
+              ? '<div style="font-size:11.5px;color:var(--color-text-muted);margin-bottom:5px;">所属内容：《' + escapeHtml(item.post_title) + "》</div>"
+              : "") +
+
+            '<div style="padding:9px 12px;border-radius:7px;background:var(--color-background-secondary);font-size:13.2px;line-height:1.58;margin:6px 0;word-break:break-word;">' +
+              escapeHtml(item.content) +
+            "</div>" +
+
+            '<div class="why-valuable-bar">' +
+              "<strong>为什么值得回：</strong>" + escapeHtml(item.why_valuable) +
+            "</div>" +
+
+            receiptBanner +
+            inlineReplyBox +
+          "</div>"
+        );
+      }
+
+      async function openPlatformLiveHub(pid, triggerFeedFetch) {
+        var targetPlat = (pid && PLATFORM_ORDER.indexOf(pid) >= 0) ? pid : "zhihu";
+        state.hubPlatform = targetPlat;
+        state.analyticsViewMode = "platform_hub";
+        if (state.activeTab !== "analytics") {
+          switchTab("analytics");
+        } else {
+          renderAnalytics();
+        }
+        if (triggerFeedFetch !== false) {
+          bridge.callTool("cs_get_platform_feed", { platform: targetPlat }, { silent: true }).catch(function () {});
+        }
+      }
+
+      async function runCurateFeedback(silent) {
+        var args = {
+          min_value_score: Number(state.minValueScore || 75),
+          limit: 20
+        };
+        if (state.inboxPlatformFilter && state.inboxPlatformFilter !== "all") {
+          args.platform = state.inboxPlatformFilter;
+        }
+        try {
+          await bridge.callTool("cs_curate_valuable_feedback", args, { silent: Boolean(silent) });
+          if (!silent) {
+            showToast("已完成 AI 价值重筛（阈值 " + state.minValueScore + "+ 分）");
+          }
+        } catch (err) {
+          if (!silent) {
+            showToast("AI 价值筛选提示: " + err.message, true);
+          }
+        }
+      }
+
+      var inflightDirectReplyKeys = {};
+
+      async function sendDirectReplyFromCard(cardKey, replyId, commentId, platform) {
+        var lockKey = String(cardKey || replyId || commentId || "direct_reply");
+        if (inflightDirectReplyKeys[lockKey] || state.isTornDown) return;
+
+        var unified = buildUnifiedFeedbackItems();
+        var item = unified.find(function (x) {
+          return x.card_key === cardKey || (replyId && x.reply_id === replyId) || (commentId && x.comment_id === commentId);
+        }) || null;
+
+        var editObj = state.replyEdits[cardKey] || (replyId && state.replyEdits[replyId]);
+        var replyText = editObj && editObj.text !== undefined
+          ? String(editObj.text).trim()
+          : String((item && item.suggested_reply) || "").trim();
+
+        if (!replyText) {
+          showToast("请先输入或选择一条回复内容", true);
+          return;
+        }
+
+        var targetPlat = String(platform || (item && item.platform) || "zhihu");
+        var finalReplyId = String(replyId || (item && item.reply_id) || "");
+        var finalCommentId = String(commentId || (item && item.comment_id) || finalReplyId);
+
+        inflightDirectReplyKeys[lockKey] = true;
+        try {
+          var res = await bridge.callTool("cs_send_direct_reply", {
+            reply_id: finalReplyId,
+            comment_id: finalCommentId,
+            platform: targetPlat,
+            reply_text: replyText
+          });
+
+          if (res && res.success === false) {
+            showToast("直接回复未成功: " + (res.message || res.error || "平台连接器返回失败"), true);
+            return;
+          }
+
+          var effMode = (res && (res.dispatch_mode || res.connector_mode)) ||
+            resolveEffectiveConnectorMode(targetPlat, null, getMetricForPlatform(targetPlat));
+          var isLocalOrBundle = effMode !== "official_api" && effMode !== "external_mcp";
+          var copiedOk = false;
+          if (isLocalOrBundle || (res && res.copy_to_clipboard)) {
+            copiedOk = await copyTextToClipboard(replyText);
+          }
+
+          var studioUrl = (res && isSafeHttpUrl(res.studio_url) ? res.studio_url : "") ||
+            (res && isSafeHttpUrl(res.destination) ? res.destination : "") ||
+            getPlatformStudioUrl(targetPlat);
+
+          var rKey = cardKey || finalReplyId || finalCommentId;
+          delete state.replyEdits[rKey];
+          state.directReplyReceipts[rKey] = {
+            sent: true,
+            reply_text: replyText,
+            dispatch_mode: effMode,
+            studio_url: studioUrl,
+            copied: copiedOk,
+            message: (res && res.message) || "已直接回复",
+            timestamp: new Date().toISOString()
+          };
+          renderAll();
+
+          showToast(
+            "已直接回复 " + getPlatformMeta(targetPlat).name + " 读者 ✓" +
+            (copiedOk ? "（回复文本已自动复制到剪贴板）" : "")
+          );
+        } catch (err) {
+          showToast("发送直接回复失败: " + err.message, true);
+        } finally {
+          delete inflightDirectReplyKeys[lockKey];
+        }
+      }
+
+      /* ---------------- Workspace 3: 全域账户数据 & 单平台全景视图 (Analytics & Platform Live Hub) ---------------- */
+      function renderPlatformLiveHub(pid) {
+        var meta = getPlatformMeta(pid);
+        var metric = getMetricForPlatform(pid);
+        var spec = getSpecForPlatform(pid);
+        var modeKey = resolveEffectiveConnectorMode(pid, null, metric);
+        var conn = CONNECTOR_LABELS[modeKey] || CONNECTOR_LABELS.export_bundle;
+        var mcpName = (spec && spec.external_mcp_server) || (state.bridges[pid] && state.bridges[pid].server_name) || "";
+        var delta7d = Number(metric.followers_delta_7d || 0);
+        var deltaCls = delta7d >= 0 ? "pill-success" : "pill-danger";
+        var studioUrl = getPlatformStudioUrl(pid);
+
+        var activities = getPostActivitiesForPlatform(pid);
+        var allPlatFeedback = buildUnifiedFeedbackItems().filter(function (x) { return x.platform === pid; });
+
+        var pendingValuable = allPlatFeedback.filter(function (x) {
+          var isSent = Boolean((x.receipt && x.receipt.sent) || x.status === "approved_sent" || x.status === "auto_sent");
+          return !isSent && x.status !== "ignored";
+        }).sort(function (a, b) { return b.value_score - a.value_score; });
+
+        var agentHistory = allPlatFeedback.filter(function (x) {
+          return Boolean((x.receipt && x.receipt.sent) || x.status === "approved_sent" || x.status === "auto_sent");
+        });
+
+        var activeFeedbackList = state.hubReplyTab === "agent_history" ? agentHistory : pendingValuable;
+
+        var topNavBar =
+          '<div class="card" style="margin-bottom:14px;">' +
+            '<div class="card-header" style="gap:10px;">' +
+              '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                '<button type="button" class="btn btn-sm" data-action="close-platform-hub">← 八端全域总览</button>' +
+                '<span style="font-weight:700;font-size:14.5px;display:inline-flex;align-items:center;gap:7px;">' +
+                  '<span style="width:9px;height:9px;border-radius:50%;background:' + escapeAttr(meta.accent) + '"></span>' +
+                  escapeHtml(meta.name) + " · 单平台全景视图" +
+                "</span>" +
+                '<span class="pill ' + conn.cls + '">' + conn.text + "</span>" +
+              "</div>" +
+              '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                '<button type="button" class="btn btn-sm btn-soft" data-action="refresh-platform-feed" data-platform="' + escapeAttr(pid) + '">🔄 刷新该端实时动态</button>' +
+                '<button type="button" class="btn btn-sm" data-action="open-single-preview" data-platform="' + escapeAttr(pid) + '">跳转展示器预览</button>' +
+                '<button type="button" class="btn btn-sm" data-action="open-ext-url" data-url="' + escapeAttr(studioUrl) + '">打开创作后台 ↗</button>' +
+                '<button type="button" class="btn btn-sm" data-action="open-mcp-modal" data-platform="' + escapeAttr(pid) + '">MCP 桥接</button>' +
+              "</div>" +
+            "</div>" +
+            '<div style="padding:8px 14px;background:var(--color-background-secondary);display:flex;align-items:center;gap:6px;overflow-x:auto;">' +
+              PLATFORM_ORDER.map(function (p) {
+                var pm = getPlatformMeta(p);
+                return '<button type="button" class="plat-pill' + (p === pid ? " active" : "") + '" style="padding:4px 10px;font-size:11.8px;flex-shrink:0;" data-action="open-platform-hub" data-platform="' + escapeAttr(p) + '">' + escapeHtml(pm.name) + "</button>";
+              }).join("") +
+            "</div>" +
+          "</div>";
+
+        var kpiStrip =
+          '<div class="hub-kpi-grid">' +
+            '<div class="card kpi-card">' +
+              '<div class="kpi-label">账号粉丝数 (7日净增)</div>' +
+              '<div class="kpi-value">' +
+                "<span>" + formatCompactNum(metric.followers) + "</span>" +
+                '<span class="pill ' + deltaCls + ' mono" style="font-size:10.5px;">' + (delta7d >= 0 ? "+" : "") + formatCompactNum(delta7d) + "</span>" +
+              "</div>" +
+            "</div>" +
+            '<div class="card kpi-card">' +
+              '<div class="kpi-label">30日阅读 / 播放</div>' +
+              '<div class="kpi-value"><span>' + formatCompactNum(metric.total_views_30d) + "</span></div>" +
+            "</div>" +
+            '<div class="card kpi-card">' +
+              '<div class="kpi-label">30日获赞总数</div>' +
+              '<div class="kpi-value"><span>' + formatCompactNum(metric.total_likes_30d) + "</span></div>" +
+            "</div>" +
+            '<div class="card kpi-card">' +
+              '<div class="kpi-label">30日评论互动</div>' +
+              '<div class="kpi-value"><span>' + formatCompactNum(metric.total_comments_30d) + "</span></div>" +
+            "</div>" +
+            '<div class="card kpi-card">' +
+              '<div class="kpi-label">账号与连接通道</div>' +
+              '<div style="margin-top:6px;font-weight:650;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(metric.account_name) + "</div>" +
+              '<div style="margin-top:3px;display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' +
+                '<span class="pill ' + conn.cls + '" style="font-size:10.5px;">' + conn.text + "</span>" +
+                (mcpName ? '<span class="mono" style="font-size:10.5px;color:var(--color-brand);">' + escapeHtml(mcpName) + "</span>" : "") +
+              "</div>" +
+            "</div>" +
+          "</div>";
+
+        var postsCol =
+          '<div class="card">' +
+            '<div class="card-header">' +
+              "<div>" +
+                '<h3 class="card-title">' + escapeHtml(meta.name) + " 内容表现与实时点赞/评论</h3>" +
+                '<p class="card-subtitle">实时追踪已发布/已适配内容的阅读播放、新增点赞与评论热度</p>' +
+              "</div>" +
+              '<span class="pill mono">' + activities.length + " 篇内容</span>" +
+            "</div>" +
+            (!activities.length
+              ? '<div class="empty-box" style="padding:28px 16px;">' +
+                  '<div style="margin-bottom:10px;">该平台暂无已发布或已适配内容记录。</div>' +
+                  '<button type="button" class="btn btn-primary btn-sm" data-action="load-ir-to-composer" data-id="' + escapeAttr(state.selectedContentId || "") + '" data-platform="' + escapeAttr(pid) + '">+ 前往创作台生成 ' + escapeHtml(meta.name) + " 内容</button>" +
+                "</div>"
+              : "<div>" + activities.map(function (act) {
+                  var statusOk = act.status === "published" || act.status === "ready" || act.status === "exported";
+                  return (
+                    '<div class="post-act-card">' +
+                      '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+                        '<div style="min-width:0;flex:1;">' +
+                          '<div style="font-weight:650;font-size:13.3px;line-height:1.4;word-break:break-word;">' + escapeHtml(act.title) + "</div>" +
+                        "</div>" +
+                        '<div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">' +
+                          '<span class="pill ' + (statusOk ? "pill-success" : "") + ' mono">' + escapeHtml(act.status) + "</span>" +
+                          (isSafeHttpUrl(act.external_url)
+                            ? '<button type="button" class="btn btn-sm" style="padding:2px 7px;font-size:11px;" data-action="open-ext-url" data-url="' + escapeAttr(act.external_url) + '">原帖 ↗</button>'
+                            : "") +
+                          '<button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px;" data-action="jump-hub-artifact" data-platform="' + escapeAttr(pid) + '" data-content-id="' + escapeAttr(act.content_id) + '">展示器预览 →</button>' +
+                        "</div>" +
+                      "</div>" +
+                      '<div class="post-act-metrics mono">' +
+                        "<span>👁 阅读/播放 <strong>" + formatCompactNum(act.views) + "</strong>" +
+                          (act.views_delta > 0 ? '<span class="delta-up">(+' + formatCompactNum(act.views_delta) + ")</span>" : "") +
+                        "</span>" +
+                        "<span>👍 点赞 <strong>" + formatCompactNum(act.likes) + "</strong>" +
+                          (act.likes_delta > 0 ? '<span class="delta-up">(+' + formatCompactNum(act.likes_delta) + ")</span>" : "") +
+                        "</span>" +
+                        "<span>⭐ 收藏 <strong>" + formatCompactNum(act.favorites) + "</strong></span>" +
+                        "<span>💬 评论 <strong>" + formatCompactNum(act.comments) + "</strong>" +
+                          (act.comments_delta > 0 ? '<span class="delta-up">(+' + formatCompactNum(act.comments_delta) + ")</span>" : "") +
+                        "</span>" +
+                      "</div>" +
+                    "</div>"
+                  );
+                }).join("") + "</div>") +
+          "</div>";
+
+        var repliesCol =
+          '<div class="card">' +
+            '<div class="card-header">' +
+              "<div>" +
+                '<h3 class="card-title">' + escapeHtml(meta.name) + " 最新评论与 Agent 回复记录</h3>" +
+                '<p class="card-subtitle">支持原地直接回复读者，或复盘 Agent 已挑选/已发送的回复历史</p>' +
+              "</div>" +
+              '<div class="segmented">' +
+                '<button type="button" class="seg-btn' + (state.hubReplyTab === "pending_valuable" ? " active" : "") + '" data-action="set-hub-reply-tab" data-tab="pending_valuable">待处理高价值互动 (' + pendingValuable.length + ")</button>" +
+                '<button type="button" class="seg-btn' + (state.hubReplyTab === "agent_history" ? " active" : "") + '" data-action="set-hub-reply-tab" data-tab="agent_history">Agent 已挑选/已发送历史 (' + agentHistory.length + ")</button>" +
+              "</div>" +
+            "</div>" +
+            (!activeFeedbackList.length
+              ? '<div class="empty-box" style="padding:28px 16px;">' +
+                  (state.hubReplyTab === "agent_history"
+                    ? "该平台暂无已发送回复记录，可在「待处理高价值互动」中一键直接回复。"
+                    : "该平台暂无待处理评论，点击顶部「🔄 立即刷新」可同步最新读者互动。") +
+                "</div>"
+              : "<div>" + activeFeedbackList.map(function (item) {
+                  return renderFeedbackCardHtml(item, {
+                    hidePlatformBadge: true,
+                    compactHistoryOnly: state.hubReplyTab === "agent_history"
+                  });
+                }).join("") + "</div>") +
+          "</div>";
+
+        return topNavBar + kpiStrip + '<div class="hub-split-grid">' + postsCol + repliesCol + "</div>";
+      }
+
       function renderAnalytics() {
         var root = document.getElementById("ws-analytics");
         if (!root) return;
+
+        if (state.analyticsViewMode === "platform_hub") {
+          renderWithPreservedFocus(root, renderPlatformLiveHub(state.hubPlatform || "zhihu"));
+          return;
+        }
 
         var rows = PLATFORM_ORDER.map(function (pid) { return getMetricForPlatform(pid); });
         var totalFollowers = rows.reduce(function (s, m) { return s + Number(m.followers || 0); }, 0);
@@ -4294,14 +6096,16 @@
         var totalViews = rows.reduce(function (s, m) { return s + Number(m.total_views_30d || 0); }, 0);
         var totalInteractions = rows.reduce(function (s, m) { return s + Number(m.total_likes_30d || 0) + Number(m.total_comments_30d || 0); }, 0);
         var pendingFromMetrics = rows.reduce(function (s, m) { return s + Number(m.pending_replies_count || 0); }, 0);
-        var pendingReplies = Math.max(
-          pendingFromMetrics,
-          state.replies.filter(function (r) { return Boolean(r && r.status === "pending_review"); }).length
-        );
+        var unifiedItems = buildUnifiedFeedbackItems();
+        var livePending = unifiedItems.filter(function (item) {
+          var isSent = Boolean((item.receipt && item.receipt.sent) || item.status === "approved_sent" || item.status === "auto_sent");
+          return !isSent && item.status !== "ignored";
+        }).length;
+        var pendingReplies = unifiedItems.length > 0 ? livePending : pendingFromMetrics;
         var maxViews = Math.max.apply(null, rows.map(function (r) { return Number(r.total_views_30d || 1); }).concat([1]));
         var kpiDeltaCls = delta7d >= 0 ? "pill-success" : "pill-danger";
 
-        root.innerHTML =
+        var overviewHtml =
           '<div class="kpi-grid">' +
             '<div class="card kpi-card">' +
               '<div class="kpi-label">全域总粉丝 (8平台合计)</div>' +
@@ -4319,10 +6123,10 @@
               '<div class="kpi-value"><span>' + formatCompactNum(totalInteractions) + "</span></div>" +
             "</div>" +
             '<div class="card kpi-card" style="cursor:pointer;" data-action="switch-tab" data-tab="inbox">' +
-              '<div class="kpi-label">待处理高优互动提醒</div>' +
+              '<div class="kpi-label">AI 精选待处理互动</div>' +
               '<div class="kpi-value">' +
                 "<span>" + pendingReplies + "</span>" +
-                '<span class="pill ' + (pendingReplies > 0 ? "pill-warning" : "pill-success") + '">点击处理 →</span>' +
+                '<span class="pill ' + (pendingReplies > 0 ? "pill-warning" : "pill-success") + '">直达精选回复 →</span>' +
               "</div>" +
             "</div>" +
           "</div>" +
@@ -4330,10 +6134,13 @@
           '<div class="card">' +
             '<div class="card-header">' +
               "<div>" +
-                '<h2 class="card-title">八大平台账户数据与连接矩阵</h2>' +
-                '<p class="card-subtitle">支持官方 API 直连、一键发布资产包导出，以及动态挂载外部社区平台 MCP Server</p>' +
+                '<h2 class="card-title">八大平台账户数据与单平台全景入口</h2>' +
+                '<p class="card-subtitle">点击任一平台的「查看平台全景 / 最新互动」即可检视该端内容实时赞评与 Agent 已挑选回复记录</p>' +
               "</div>" +
-              '<button type="button" class="btn btn-primary btn-sm" data-action="open-mcp-modal" data-platform="xiaohongshu">+ 绑定外部社区 MCP Server</button>' +
+              '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+                '<button type="button" class="btn btn-soft btn-sm" data-action="sync-live-now">🔄 同步八端实时数据</button>' +
+                '<button type="button" class="btn btn-primary btn-sm" data-action="open-mcp-modal" data-platform="xiaohongshu">+ 绑定外部社区 MCP Server</button>' +
+              "</div>" +
             "</div>" +
             '<div class="table-wrap">' +
               '<table class="clean-table">' +
@@ -4365,10 +6172,10 @@
                     return (
                       "<tr>" +
                         "<td>" +
-                          '<span style="font-weight:650;display:inline-flex;align-items:center;gap:7px;">' +
+                          '<button type="button" class="btn btn-sm" style="border:none;background:transparent;padding:0;font-weight:650;display:inline-flex;align-items:center;gap:7px;" data-action="open-platform-hub" data-platform="' + escapeAttr(pid) + '">' +
                             '<span style="width:8px;height:8px;border-radius:50%;background:' + escapeAttr(meta.accent) + '"></span>' +
                             escapeHtml(meta.name) +
-                          "</span>" +
+                          "</button>" +
                         "</td>" +
                         "<td>" +
                           '<div style="font-weight:500;display:flex;align-items:center;gap:5px;">' +
@@ -4391,13 +6198,14 @@
                         "</td>" +
                         '<td class="mono">' + formatCompactNum(m.total_likes_30d) + "</td>" +
                         '<td class="mono">' + formatCompactNum(m.total_comments_30d) + "</td>" +
-                        '<td style="max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + escapeAttr(m.top_recent_post || "") + '">' +
+                        '<td style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + escapeAttr(m.top_recent_post || "") + '">' +
                           (m.published_posts_count ? '<span class="pill mono" style="margin-right:5px;padding:1px 5px;font-size:10px;">' + Number(m.published_posts_count) + "篇</span>" : "") +
                           escapeHtml(m.top_recent_post || "—") +
                         "</td>" +
                         "<td>" +
-                          '<div style="display:flex;gap:5px;">' +
-                            '<button type="button" class="btn btn-sm" data-action="open-single-preview" data-platform="' + escapeAttr(pid) + '">查看产物</button>' +
+                          '<div style="display:flex;gap:5px;flex-wrap:nowrap;">' +
+                            '<button type="button" class="btn btn-sm btn-soft" data-action="open-platform-hub" data-platform="' + escapeAttr(pid) + '">查看平台全景 / 最新互动</button>' +
+                            '<button type="button" class="btn btn-sm" data-action="open-single-preview" data-platform="' + escapeAttr(pid) + '">产物</button>' +
                             '<button type="button" class="btn btn-sm" data-action="open-mcp-modal" data-platform="' + escapeAttr(pid) + '">MCP</button>' +
                           "</div>" +
                         "</td>" +
@@ -4408,142 +6216,165 @@
               "</table>" +
             "</div>" +
           "</div>";
+
+        renderWithPreservedFocus(root, overviewHtml);
       }
 
-      /* ---------------- Workspace 4: 互动与人设 Agent (Inbox & Personas) ---------------- */
+      /* ---------------- Workspace 4: 互动与人设 Agent (Creator Feedback Command Center) ---------------- */
       function renderInboxAndPersonas() {
         var root = document.getElementById("ws-inbox");
         if (!root) return;
 
-        var priorityBadges = {
-          critical_alert: { text: "紧急预警", cls: "pill-danger" },
-          high_value:     { text: "高优互动", cls: "pill-brand" },
-          routine_safe:   { text: "常规友好", cls: "pill-success" },
-          low_noise:      { text: "低噪忽略", cls: "" }
-        };
+        var allUnified = buildUnifiedFeedbackItems();
+        var platScoped = state.inboxPlatformFilter === "all"
+          ? allUnified
+          : allUnified.filter(function (x) { return x.platform === state.inboxPlatformFilter; });
 
-        var filtered = state.replies.filter(function (r) {
-          if (!r) return false;
-          if (state.inboxFilter === "high_priority") {
-            return r.priority === "critical_alert" || r.priority === "high_value" || r.should_notify_creator;
-          }
-          if (state.inboxFilter === "pending_review") return r.status === "pending_review";
-          if (state.inboxFilter === "sent") return r.status === "auto_sent" || r.status === "approved_sent";
-          if (state.inboxFilter === "ignored") return r.status === "ignored";
-          return true;
+        var curatedList = platScoped.filter(function (x) {
+          if (x.status === "ignored") return false;
+          if (x.priority === "low_noise" && !x.is_curated) return false;
+          return x.value_score >= state.minValueScore || (x.is_curated && x.value_score >= state.minValueScore);
+        }).sort(function (a, b) {
+          var aSent = Boolean((a.receipt && a.receipt.sent) || a.status === "approved_sent" || a.status === "auto_sent") ? 1 : 0;
+          var bSent = Boolean((b.receipt && b.receipt.sent) || b.status === "approved_sent" || b.status === "auto_sent") ? 1 : 0;
+          if (aSent !== bSent) return aSent - bSent;
+          return b.value_score - a.value_score;
         });
 
+        var chronologicalList = platScoped.slice().sort(function (a, b) {
+          var ta = Date.parse(a.created_at || "") || 0;
+          var tb = Date.parse(b.created_at || "") || 0;
+          return tb - ta;
+        });
+
+        var criticalAlertsList = platScoped.filter(function (x) {
+          return x.priority === "critical_alert" || x.risk_score >= 0.45 || /商务|合作|预警|风险/.test(x.value_category) || x.should_notify_creator;
+        }).sort(function (a, b) { return b.value_score - a.value_score; });
+
+        var repliedLedgerList = platScoped.filter(function (x) {
+          return Boolean((x.receipt && x.receipt.sent) || x.status === "auto_sent" || x.status === "approved_sent");
+        });
+
+        var activeList = curatedList;
+        if (state.inboxFilter === "all_latest") activeList = chronologicalList;
+        else if (state.inboxFilter === "critical_alerts") activeList = criticalAlertsList;
+        else if (state.inboxFilter === "replied_ledger") activeList = repliedLedgerList;
+
+        // Recent incoming like bursts strip for "💬 最新全部反馈"
+        var likeEventsHtml = "";
+        if (state.inboxFilter === "all_latest") {
+          var likeEvents = getRecentSyncEvents().filter(function (ev) {
+            return (ev.kind === "likes" || ev.kind === "like") &&
+              (state.inboxPlatformFilter === "all" || ev.platform === state.inboxPlatformFilter);
+          }).slice(0, 4);
+          if (likeEvents.length) {
+            likeEventsHtml =
+              '<div style="padding:9px 16px;border-bottom:1px solid var(--color-border-primary);background:var(--color-background-secondary);display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.8px;">' +
+                '<strong style="color:var(--color-text-secondary);">⚡ 最新点赞波峰：</strong>' +
+                likeEvents.map(function (ev) {
+                  var pm = getPlatformMeta(ev.platform);
+                  return '<button type="button" class="pill" style="cursor:pointer;" data-action="open-platform-hub" data-platform="' + escapeAttr(ev.platform) + '">' +
+                    '<span style="color:' + escapeAttr(pm.accent) + ';font-weight:600;">' + escapeHtml(pm.name) + "</span> · " +
+                    escapeHtml(ev.title.slice(0, 18)) + " " +
+                    '<strong style="color:var(--color-success);">' + escapeHtml(ev.delta_text || "+赞") + "</strong>" +
+                  "</button>";
+                }).join("") +
+              "</div>";
+          }
+        }
+
+        var simDraft = state.simDraft || {
+          plat: "zhihu",
+          author: "架构师林舟",
+          post: "单源八端跨模态工程实践",
+          text: "请问 L1 动态图文配音视频在没有配置云端 API Key 的离线环境下也能稳定生成吗？"
+        };
         var simBox = state.showTriageSimulator
           ? '<div style="padding:14px 16px;background:var(--color-background-secondary);border-bottom:1px solid var(--color-border-primary);">' +
               '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">' +
                 '<strong style="font-size:12.5px;">模拟新评论到达并触发分诊 Agent (cs_triage_comment)</strong>' +
                 '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
                   '<button type="button" class="btn btn-sm" data-action="fill-sim-comment" data-preset="tech">填入技术深问</button>' +
-                  '<button type="button" class="btn btn-sm" data-action="fill-sim-comment" data-preset="risk">填入争议预警</button>' +
+                  '<button type="button" class="btn btn-sm" data-action="fill-sim-comment" data-preset="risk">填入商务/预警</button>' +
                   '<button type="button" class="btn btn-sm" data-action="fill-sim-comment" data-preset="praise">填入常规好评</button>' +
                 "</div>" +
               "</div>" +
               '<div class="sim-meta-grid">' +
                 '<select id="sim-cmt-plat" class="select">' +
-                  PLATFORM_ORDER.map(function (pid) { return '<option value="' + escapeAttr(pid) + '">' + escapeHtml(getPlatformMeta(pid).name) + "</option>"; }).join("") +
+                  PLATFORM_ORDER.map(function (pid) { return '<option value="' + escapeAttr(pid) + '"' + (simDraft.plat === pid ? " selected" : "") + ">" + escapeHtml(getPlatformMeta(pid).name) + "</option>"; }).join("") +
                 "</select>" +
-                '<input id="sim-cmt-author" class="input" type="text" value="架构师林舟" placeholder="评论者昵称" />' +
-                '<input id="sim-cmt-post" class="input" type="text" value="单源八端跨模态工程实践" placeholder="所属文章/视频标题" />' +
+                '<input id="sim-cmt-author" class="input" type="text" value="' + escapeAttr(simDraft.author) + '" placeholder="评论者昵称" />' +
+                '<input id="sim-cmt-post" class="input" type="text" value="' + escapeAttr(simDraft.post) + '" placeholder="所属文章/视频标题" />' +
               "</div>" +
               '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
-                '<input id="sim-cmt-text" class="input" style="flex:1 1 200px;min-width:0;" type="text" value="请问 L1 动态图文配音视频在没有配置云端 API Key 的离线环境下也能稳定生成吗？" placeholder="输入评论内容…" />' +
+                '<input id="sim-cmt-text" class="input" style="flex:1 1 200px;min-width:0;" type="text" value="' + escapeAttr(simDraft.text) + '" placeholder="输入评论内容…" />' +
                 '<button type="button" class="btn btn-primary" data-action="submit-sim-comment">立即分诊</button>' +
               "</div>" +
             "</div>"
           : "";
 
+        var viewTabs = [
+          { id: "ai_curated",      label: "✨ AI 价值精选 (" + curatedList.length + ")" },
+          { id: "all_latest",      label: "💬 最新全部反馈 (" + chronologicalList.length + ")" },
+          { id: "critical_alerts", label: "🚨 高优预警 (" + criticalAlertsList.length + ")" },
+          { id: "replied_ledger",  label: "✅ 已挑选/已回复台账 (" + repliedLedgerList.length + ")" }
+        ];
+
         var queueHtml =
           '<div class="card">' +
             '<div class="card-header">' +
               "<div>" +
-                '<h2 class="card-title">智能互动分诊队列</h2>' +
-                '<p class="card-subtitle">自动识别高价值读者提问与潜在公关风险，生成符合各平台语感的双版本回复建议</p>' +
+                '<h2 class="card-title">用户反馈精选与原地直接回复中枢</h2>' +
+                '<p class="card-subtitle">AI 自动从八端评论流提炼高价值提问、内容建议与合作线索，支持 ' + escapeHtml(formatDirectReplyShortcutHint()) + " 秒级回信</p>" +
               "</div>" +
-              '<button type="button" class="btn btn-soft btn-sm" data-action="toggle-triage-sim">' +
-                (state.showTriageSimulator ? "收起模拟器" : "+ 模拟收到新评论") +
-              "</button>" +
+              '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                '<button type="button" class="btn btn-sm" data-action="sync-live-now">🔄 拉取最新反馈</button>' +
+                '<button type="button" class="btn btn-soft btn-sm" data-action="toggle-triage-sim">' +
+                  (state.showTriageSimulator ? "收起模拟器" : "+ 模拟新评论") +
+                "</button>" +
+              "</div>" +
             "</div>" +
-            '<div style="padding:9px 16px;border-bottom:1px solid var(--color-border-primary);display:flex;gap:6px;flex-wrap:wrap;">' +
-              [
-                { id: "all",            label: "全部 (" + state.replies.length + ")" },
-                { id: "high_priority",  label: "高优提醒" },
-                { id: "pending_review", label: "待批复" },
-                { id: "sent",           label: "已自动/已回复" },
-                { id: "ignored",        label: "已忽略" }
-              ].map(function (f) {
-                return '<button type="button" class="plat-pill' + (state.inboxFilter === f.id ? " active" : "") + '" style="padding:3px 10px;font-size:11.8px;" data-action="set-inbox-filter" data-filter="' + escapeAttr(f.id) + '">' + escapeHtml(f.label) + "</button>";
-              }).join("") +
+
+            '<div style="padding:10px 16px;border-bottom:1px solid var(--color-border-primary);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+              '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+                viewTabs.map(function (tab) {
+                  var isAct = state.inboxFilter === tab.id;
+                  return '<button type="button" class="plat-pill' + (isAct ? " active" : "") + '" style="padding:4px 11px;font-size:12px;" data-action="set-inbox-filter" data-filter="' + escapeAttr(tab.id) + '">' + escapeHtml(tab.label) + "</button>";
+                }).join("") +
+              "</div>" +
+              '<select id="inbox-plat-select" class="select select-compact" aria-label="按平台筛选反馈">' +
+                '<option value="all"' + (state.inboxPlatformFilter === "all" ? " selected" : "") + ">全部 8 大平台</option>" +
+                PLATFORM_ORDER.map(function (pid) {
+                  return '<option value="' + escapeAttr(pid) + '"' + (state.inboxPlatformFilter === pid ? " selected" : "") + ">" + escapeHtml(getPlatformMeta(pid).name) + "</option>";
+                }).join("") +
+              "</select>" +
             "</div>" +
+
+            '<div class="curation-toolbar">' +
+              '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                '<span style="font-size:12px;font-weight:600;color:var(--color-text-secondary);">AI 最低价值分阈值：</span>' +
+                '<div class="segmented" role="group" aria-label="AI最低价值分选择">' +
+                  [60, 75, 85].map(function (sc) {
+                    return '<button type="button" class="seg-btn' + (state.minValueScore === sc ? " active" : "") + ' mono" data-action="set-min-value-score" data-score="' + sc + '">' + sc + "+</button>";
+                  }).join("") +
+                "</div>" +
+              "</div>" +
+              '<button type="button" class="btn btn-sm btn-soft" style="font-weight:600;" data-action="curate-feedback">✨ 重新 AI 筛选</button>' +
+            "</div>" +
+
             simBox +
-            (filtered.length === 0
-              ? '<div class="empty-box">当前筛选条件下暂无互动条目，可点击右上角「模拟收到新评论」测试实时分诊。</div>'
-              : "<div>" + filtered.map(function (draft) {
-                  var cmt = draft.comment || {};
-                  var pMeta = getPlatformMeta(cmt.platform);
-                  var pri = priorityBadges[draft.priority] || priorityBadges.routine_safe;
-                  var editEntry = state.replyEdits[draft.id] || {
-                    variant: "A",
-                    text: draft.suggested_reply || ""
-                  };
-                  var rawSent = (draft.sentiment_score !== undefined && draft.sentiment_score !== null) ? Number(draft.sentiment_score) : 0.5;
-                  var rawRisk = (draft.risk_score !== undefined && draft.risk_score !== null) ? Number(draft.risk_score) : 0;
-                  var sentPct = Math.round(Math.max(0, Math.min(1, Number.isFinite(rawSent) ? rawSent : 0.5)) * 100);
-                  var riskPct = Math.round(Math.max(0, Math.min(1, Number.isFinite(rawRisk) ? rawRisk : 0)) * 100);
-                  var isDone = draft.status === "approved_sent" || draft.status === "auto_sent" || draft.status === "ignored";
+            likeEventsHtml +
 
-                  return (
-                    '<div class="reply-card">' +
-                      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">' +
-                        '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-                          '<span class="pill" style="font-weight:600;color:' + escapeAttr(pMeta.accent) + '">' + escapeHtml(pMeta.name) + "</span>" +
-                          '<span class="pill ' + pri.cls + '">' + pri.text + "</span>" +
-                          "<strong>" + escapeHtml(cmt.author_name || "读者") + "</strong>" +
-                          (cmt.author_handle ? '<span class="mono" style="font-size:11px;color:var(--color-text-muted);">' + escapeHtml(cmt.author_handle) + "</span>" : "") +
-                          (cmt.likes ? '<span style="font-size:11px;color:var(--color-text-muted);">👍 ' + formatCompactNum(cmt.likes) + "</span>" : "") +
-                          (cmt.post_title ? '<span style="font-size:11.5px;color:var(--color-text-muted);">评《' + escapeHtml(cmt.post_title) + "》</span>" : "") +
-                        "</div>" +
-                        '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' +
-                          (draft.model_used ? '<span class="pill mono" style="font-size:10.5px;">' + escapeHtml(draft.model_used) + "</span>" : "") +
-                          '<span class="pill mono">' + escapeHtml(draft.status || "pending_review") + "</span>" +
-                        "</div>" +
-                      "</div>" +
-
-                      '<div style="padding:9px 12px;border-radius:7px;background:var(--color-background-secondary);font-size:13px;margin:8px 0;word-break:break-word;">' +
-                        escapeHtml(cmt.content || "") +
-                      "</div>" +
-
-                      '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:11.5px;color:var(--color-text-secondary);margin-bottom:8px;">' +
-                        "<span>分诊依据：" + escapeHtml(draft.triage_reason || "语义情绪与人设匹配") + "</span>" +
-                        '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">' +
-                          "<span>友善度 " + sentPct + '% <span class="meter-bar"><span class="meter-fill" style="width:' + sentPct + '%;background:var(--color-success)"></span></span></span>' +
-                          "<span>风险值 " + riskPct + '% <span class="meter-bar"><span class="meter-fill" style="width:' + riskPct + '%;background:' + (riskPct > 50 ? "var(--color-danger)" : "var(--color-warning)") + '"></span></span></span>' +
-                        "</div>" +
-                      "</div>" +
-
-                      '<div style="margin-top:8px;">' +
-                        '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:5px;">' +
-                          '<span style="font-size:11.8px;font-weight:600;color:var(--color-text-secondary);">草拟回复（当前：方案 ' + editEntry.variant + "，可直接编辑）</span>" +
-                          (draft.alternative_reply
-                            ? '<button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px;" data-action="switch-reply-variant" data-id="' + escapeAttr(draft.id) + '">' +
-                                (editEntry.variant === "A" ? "⇄ 切换备选回复 B" : "⇄ 切回建议回复 A") +
-                              "</button>"
-                            : "") +
-                        "</div>" +
-                        '<textarea class="textarea reply-edit-box" style="min-height:68px;font-size:12.8px;" data-reply-id="' + escapeAttr(draft.id) + '">' + escapeHtml(editEntry.text) + "</textarea>" +
-                        '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;flex-wrap:wrap;">' +
-                          '<button type="button" class="btn btn-sm" data-action="decide-reply" data-decision="ignore" data-id="' + escapeAttr(draft.id) + '">忽略</button>' +
-                          '<button type="button" class="btn btn-sm btn-primary" data-action="decide-reply" data-decision="approve" data-id="' + escapeAttr(draft.id) + '">' +
-                            (isDone ? "重新批准并更新回复" : "✓ 批准回复") +
-                          "</button>" +
-                        "</div>" +
-                      "</div>" +
-                    "</div>"
-                  );
+            (activeList.length === 0
+              ? '<div class="empty-box">' +
+                  (state.inboxFilter === "replied_ledger"
+                    ? "尚无已自动或已直接回复的历史记录，在「✨ AI 价值精选」中点击「🚀 直接回复」即可沉淀至本台账。"
+                    : ("当前筛选条件下暂无达到 " + state.minValueScore + "+ 分的反馈，可调低阈值至 60+ 或点击顶部「🔄 立即刷新」同步新评论。")) +
+                "</div>"
+              : "<div>" + activeList.map(function (item) {
+                  return renderFeedbackCardHtml(item, {
+                    compactHistoryOnly: state.inboxFilter === "replied_ledger"
+                  });
                 }).join("") + "</div>") +
           "</div>";
 
@@ -4604,7 +6435,7 @@
             "</div>" +
           "</div>";
 
-        root.innerHTML = '<div class="split-grid">' + queueHtml + personaHtml + "</div>";
+        renderWithPreservedFocus(root, '<div class="split-grid">' + queueHtml + personaHtml + "</div>");
       }
 
       /* ---------------- Workspace 5: 模型路由与安全 (Models & Budget) ---------------- */
@@ -4643,7 +6474,7 @@
         var geminiOk = Boolean(state.providerStatus.gemini);
         var openaiOk = Boolean(state.providerStatus.openai_compat);
 
-        root.innerHTML =
+        var modelsHtml =
           '<div class="card" style="margin-bottom:16px;">' +
             '<div class="card-header">' +
               "<div>" +
@@ -4745,6 +6576,8 @@
               "</table>" +
             "</div>" +
           "</div>";
+
+        renderWithPreservedFocus(root, modelsHtml);
       }
 
       /* =========================================================================
@@ -4797,10 +6630,13 @@
       var estimateDebounceTimer = null;
       function scheduleAutoEstimate() {
         clearTimeout(estimateDebounceTimer);
+        if (state.isTornDown) return;
         var bodyEl = document.getElementById("comp-body");
         if (!bodyEl || !bodyEl.value.trim() || !state.targetPlatforms.length) return;
         estimateDebounceTimer = setTimeout(function () {
-          runEstimateCost(true);
+          if (!state.isTornDown) {
+            runEstimateCost(true);
+          }
         }, 420);
       }
 
@@ -4986,23 +6822,92 @@
       }
 
       /* =========================================================================
-       * 8. Delegated Event Listeners & Keyboard Navigation
+       * 8. Delegated Event Listeners & Cross-Platform Keyboard Navigation
        * ========================================================================= */
       document.addEventListener("click", async function (e) {
         var el = getEventElement(e);
         if (!el || typeof el.closest !== "function") return;
+
+        // Close MCP modal when clicking directly on backdrop
+        if (el.id === "mcp-modal") {
+          closeMcpModal();
+          return;
+        }
+
+        // Route external links inside sanitized rich-HTML previews through host-safe openExternalUrl
+        var richAnchor = el.closest(".wechat-rich-content a[href]");
+        if (richAnchor) {
+          var rawHref = richAnchor.getAttribute("href") || "";
+          if (rawHref && rawHref.indexOf("#") !== 0) {
+            e.preventDefault();
+            bridge.openExternalUrl(rawHref);
+            return;
+          }
+        }
+
+        // Close recent live events popover when clicking outside
+        if (state.liveEventsOpen && !el.closest("#live-events-wrap")) {
+          state.liveEventsOpen = false;
+          renderLiveEventsPopover();
+        }
+
         var target = el.closest("[data-action]");
         if (!target) return;
         var action = target.getAttribute("data-action");
 
         if (action === "switch-tab") {
-          switchTab(target.getAttribute("data-tab") || "showcase");
+          var nextTab = target.getAttribute("data-tab") || "showcase";
+          if (nextTab === "analytics" && target.classList.contains("nav-tab")) {
+            state.analyticsViewMode = "overview";
+          }
+          switchTab(nextTab);
         } else if (action === "toggle-theme") {
           var cur = document.documentElement.getAttribute("data-theme") || "light";
           setTheme(cur === "dark" ? "light" : "dark");
+        } else if (action === "toggle-live-events") {
+          state.liveEventsOpen = !state.liveEventsOpen;
+          renderLiveEventsPopover();
+        } else if (action === "sync-live-now") {
+          runLiveSync({ silent: false, isAuto: false });
+        } else if (action === "jump-live-event") {
+          var evPlat = target.getAttribute("data-platform") || "zhihu";
+          var evDest = target.getAttribute("data-dest") || "hub";
+          state.liveEventsOpen = false;
+          renderLiveEventsPopover();
+          if (evDest === "inbox") {
+            state.inboxPlatformFilter = evPlat;
+            state.inboxFilter = "ai_curated";
+            switchTab("inbox");
+          } else {
+            openPlatformLiveHub(evPlat, true);
+          }
+        } else if (action === "open-platform-hub") {
+          openPlatformLiveHub(target.getAttribute("data-platform") || "zhihu", true);
+        } else if (action === "close-platform-hub") {
+          state.analyticsViewMode = "overview";
+          renderAnalytics();
+        } else if (action === "refresh-platform-feed") {
+          var feedPlat = target.getAttribute("data-platform") || state.hubPlatform || "zhihu";
+          try {
+            await bridge.callTool("cs_get_platform_feed", { platform: feedPlat });
+            showToast("已刷新 " + getPlatformMeta(feedPlat).name + " 平台最新动态与互动");
+          } catch (err) {
+            showToast("刷新平台动态失败: " + err.message, true);
+          }
+        } else if (action === "jump-hub-artifact") {
+          var hubCid = target.getAttribute("data-content-id") || "";
+          var hubPid = target.getAttribute("data-platform") || state.hubPlatform || "zhihu";
+          if (hubCid) state.selectedContentId = hubCid;
+          state.selectedPlatform = hubPid;
+          state.showcaseViewMode = "single";
+          state.xhsSlideIndex = 0;
+          switchTab("showcase");
+        } else if (action === "set-hub-reply-tab") {
+          state.hubReplyTab = target.getAttribute("data-tab") === "agent_history" ? "agent_history" : "pending_valuable";
+          renderAnalytics();
         } else if (action === "refresh-dashboard") {
           bridge.callTool("cs_get_dashboard", {}).then(function () {
-            showToast("全域数据已刷新");
+            showToast("全域工作台快照已刷新");
           }).catch(function (err) {
             showToast("刷新失败: " + err.message, true);
           });
@@ -5135,8 +7040,42 @@
         } else if (action === "close-mcp-modal") {
           closeMcpModal();
         } else if (action === "set-inbox-filter") {
-          state.inboxFilter = target.getAttribute("data-filter") || "all";
+          state.inboxFilter = target.getAttribute("data-filter") || "ai_curated";
           renderInboxAndPersonas();
+        } else if (action === "set-min-value-score") {
+          var nextScore = Number(target.getAttribute("data-score") || 75);
+          state.minValueScore = Number.isFinite(nextScore) ? nextScore : 75;
+          renderInboxAndPersonas();
+          runCurateFeedback(true);
+        } else if (action === "curate-feedback") {
+          runCurateFeedback(false);
+        } else if (action === "fill-reply-draft") {
+          var fKey = target.getAttribute("data-key") || "";
+          var fVar = target.getAttribute("data-variant") || "A";
+          var matchedItem = buildUnifiedFeedbackItems().find(function (x) { return x.card_key === fKey; });
+          if (matchedItem) {
+            var nextTxt = "";
+            if (fVar === "A") nextTxt = matchedItem.suggested_reply || "";
+            else if (fVar === "B") nextTxt = matchedItem.alternative_reply || matchedItem.suggested_reply || "";
+            state.replyEdits[fKey] = { variant: fVar, text: nextTxt };
+            renderAll();
+            var container = state.activeTab === "analytics" ? document.getElementById("ws-analytics") : document.getElementById("ws-inbox");
+            if (container) {
+              var boxes = container.querySelectorAll(".reply-edit-box");
+              for (var bi = 0; bi < boxes.length; bi++) {
+                if (boxes[bi].getAttribute("data-card-key") === fKey) {
+                  boxes[bi].focus({ preventScroll: true });
+                  break;
+                }
+              }
+            }
+          }
+        } else if (action === "send-direct-reply") {
+          var drKey = target.getAttribute("data-key") || "";
+          var drRid = target.getAttribute("data-reply-id") || "";
+          var drCid = target.getAttribute("data-comment-id") || "";
+          var drPlat = target.getAttribute("data-platform") || "zhihu";
+          sendDirectReplyFromCard(drKey, drRid, drCid, drPlat);
         } else if (action === "toggle-triage-sim") {
           state.showTriageSimulator = !state.showTriageSimulator;
           renderInboxAndPersonas();
@@ -5144,23 +7083,23 @@
           var pType = target.getAttribute("data-preset");
           var txtEl = document.getElementById("sim-cmt-text");
           var autEl = document.getElementById("sim-cmt-author");
-          if (txtEl && autEl) {
-            if (pType === "tech") {
-              autEl.value = "后端架构师陈默";
-              txtEl.value = "请问 Content IR 在拆解代码块时如何保证 CSDN 与知乎的语法高亮标签不丢失？";
-            } else if (pType === "risk") {
-              autEl.value = "行业观察员";
-              txtEl.value = "你们这套自动回复方案如果误发了商业合作报价谁来负责？需要商务负责人尽快私信对接！";
-            } else {
-              autEl.value = "野生前端小李";
-              txtEl.value = "太干货了！已经三连收藏，期待下一期 MCP App 实战教程！";
-            }
+          if (pType === "tech") {
+            state.simDraft.author = "后端架构师陈默";
+            state.simDraft.text = "请问 Content IR 在拆解代码块时如何保证 CSDN 与知乎的语法高亮标签不丢失？";
+          } else if (pType === "risk") {
+            state.simDraft.author = "开发者生态合作负责人";
+            state.simDraft.text = "您好，我们非常认可这套 MCP 跨模态工作流，希望洽谈技术专访与年度商业合作，请问如何对接？";
+          } else {
+            state.simDraft.author = "野生前端小李";
+            state.simDraft.text = "太干货了！已经三连收藏，期待下一期 MCP App 实战教程！";
           }
+          if (autEl) autEl.value = state.simDraft.author;
+          if (txtEl) txtEl.value = state.simDraft.text;
         } else if (action === "submit-sim-comment") {
-          var cPlat = (document.getElementById("sim-cmt-plat") || {}).value || "zhihu";
-          var cAuthor = ((document.getElementById("sim-cmt-author") || {}).value || "热心读者").trim();
-          var cPost = ((document.getElementById("sim-cmt-post") || {}).value || "").trim();
-          var cBody = ((document.getElementById("sim-cmt-text") || {}).value || "").trim();
+          var cPlat = (document.getElementById("sim-cmt-plat") || {}).value || state.simDraft.plat || "zhihu";
+          var cAuthor = ((document.getElementById("sim-cmt-author") || {}).value || state.simDraft.author || "热心读者").trim();
+          var cPost = ((document.getElementById("sim-cmt-post") || {}).value || state.simDraft.post || "").trim();
+          var cBody = ((document.getElementById("sim-cmt-text") || {}).value || state.simDraft.text || "").trim();
           if (!cBody) {
             showToast("请输入模拟评论内容", true);
             return;
@@ -5172,28 +7111,17 @@
               author_name: cAuthor,
               content: cBody
             });
-            showToast("已完成新评论分诊并生成人设回复草稿");
+            showToast("已完成新评论分诊并载入 AI 价值精选中枢");
           } catch (err) {
             showToast("评论分诊失败: " + err.message, true);
           }
-        } else if (action === "switch-reply-variant") {
-          var rId = target.getAttribute("data-id");
-          var draft = state.replies.find(function (r) { return Boolean(r && r.id === rId); });
-          if (draft) {
-            var curEdit = state.replyEdits[rId] || { variant: "A", text: draft.suggested_reply || "" };
-            var nextVar = curEdit.variant === "A" ? "B" : "A";
-            state.replyEdits[rId] = {
-              variant: nextVar,
-              text: nextVar === "B" ? (draft.alternative_reply || draft.suggested_reply || "") : (draft.suggested_reply || "")
-            };
-            renderInboxAndPersonas();
-          }
         } else if (action === "decide-reply") {
           var decId = target.getAttribute("data-id");
+          var decKey = target.getAttribute("data-key") || decId;
           var decision = target.getAttribute("data-decision"); // "approve" | "ignore"
           var draftObj = state.replies.find(function (r) { return Boolean(r && r.id === decId); });
-          var editedText = (state.replyEdits[decId] && state.replyEdits[decId].text !== undefined)
-            ? state.replyEdits[decId].text
+          var editedText = (state.replyEdits[decKey] && state.replyEdits[decKey].text !== undefined)
+            ? state.replyEdits[decKey].text
             : ((draftObj && draftObj.suggested_reply) || "");
           try {
             await bridge.callTool("cs_decide_reply", {
@@ -5249,11 +7177,16 @@
           syncComposerModalityUi();
           scheduleAutoEstimate();
         } else if (el.classList.contains("reply-edit-box")) {
-          var rId = el.getAttribute("data-reply-id");
-          if (rId) {
-            var prev = state.replyEdits[rId] || { variant: "A" };
-            state.replyEdits[rId] = { variant: prev.variant, text: el.value };
+          var cKey = el.getAttribute("data-card-key") || el.getAttribute("data-reply-id");
+          if (cKey) {
+            state.replyEdits[cKey] = { variant: "custom", text: el.value };
           }
+        } else if (el.id === "sim-cmt-author") {
+          state.simDraft.author = el.value;
+        } else if (el.id === "sim-cmt-post") {
+          state.simDraft.post = el.value;
+        } else if (el.id === "sim-cmt-text") {
+          state.simDraft.text = el.value;
         } else if (el.id === "persona-style") {
           var pKey = state.selectedPersonaPlatform;
           state.personaEdits[pKey] = Object.assign({}, state.personaEdits[pKey] || {}, {
@@ -5291,7 +7224,15 @@
       document.addEventListener("change", function (e) {
         var el = getEventElement(e);
         if (!el || !el.classList) return;
-        if (el.id === "comp-modality") {
+        if (el.id === "auto-refresh-select") {
+          setAutoRefreshInterval(Number(el.value || 0), false);
+        } else if (el.id === "inbox-plat-select") {
+          state.inboxPlatformFilter = el.value || "all";
+          renderInboxAndPersonas();
+          runCurateFeedback(true);
+        } else if (el.id === "sim-cmt-plat") {
+          state.simDraft.plat = el.value || "zhihu";
+        } else if (el.id === "comp-modality") {
           var bodyEl = document.getElementById("comp-body");
           var curBody = (bodyEl && bodyEl.value.trim()) || "";
           var isUnmodifiedSample = Object.keys(MODALITY_TEMPLATES).some(function (k) {
@@ -5385,11 +7326,25 @@
         return Boolean(el.isContentEditable);
       }
 
+      document.addEventListener("compositionstart", function () {
+        isImeComposing = true;
+      });
+
+      document.addEventListener("compositionend", function () {
+        isImeComposing = false;
+      });
+
       document.addEventListener("keydown", function (e) {
         // Never hijack IME candidate selection or composition keystrokes
         if (e.isComposing || e.keyCode === 229) return;
 
         if (e.key === "Escape") {
+          if (state.liveEventsOpen) {
+            e.preventDefault();
+            state.liveEventsOpen = false;
+            renderLiveEventsPopover();
+            return;
+          }
           var modal = document.getElementById("mcp-modal");
           if (modal && modal.classList.contains("open")) {
             e.preventDefault();
@@ -5398,21 +7353,48 @@
           return;
         }
 
+        // Cmd+Enter (macOS) / Ctrl+Enter (Windows/Linux) inside Inline Direct Reply textarea
+        if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter")) {
+          if (e.repeat) return;
+          var activeEl = getEventElement(e);
+          if (activeEl && activeEl.classList && activeEl.classList.contains("reply-edit-box")) {
+            e.preventDefault();
+            var cKey = activeEl.getAttribute("data-card-key") || "";
+            var rId = activeEl.getAttribute("data-reply-id") || "";
+            var cId = activeEl.getAttribute("data-comment-id") || "";
+            var plat = activeEl.getAttribute("data-platform") || "zhihu";
+            state.replyEdits[cKey || rId] = {
+              variant: (state.replyEdits[cKey || rId] && state.replyEdits[cKey || rId].variant) || "custom",
+              text: activeEl.value
+            };
+            sendDirectReplyFromCard(cKey, rId, cId, plat);
+            return;
+          }
+        }
+
+        // Option+1..5 (macOS e.code === "Digit1".."Digit5" where e.key is "¡" etc.) & Alt+1..5 (Windows/Linux)
         if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-          if (isEditableTarget(e.target)) return;
-          var keyMap = { "1": "showcase", "2": "create", "3": "analytics", "4": "inbox", "5": "models" };
+          if (e.repeat || isEditableTarget(e.target)) return;
           var codeMap = { "Digit1": "showcase", "Digit2": "create", "Digit3": "analytics", "Digit4": "inbox", "Digit5": "models" };
-          var destTab = keyMap[e.key] || codeMap[e.code];
+          var keyMap = { "1": "showcase", "2": "create", "3": "analytics", "4": "inbox", "5": "models" };
+          var destTab = (e.code && Object.prototype.hasOwnProperty.call(codeMap, e.code)) ? codeMap[e.code] : keyMap[e.key];
           if (destTab) {
             e.preventDefault();
+            if (destTab === "analytics" && state.activeTab === "analytics" && state.analyticsViewMode === "platform_hub") {
+              state.analyticsViewMode = "overview";
+            }
             switchTab(destTab);
           }
         }
       });
 
+      document.addEventListener("visibilitychange", onDocumentVisibilityChange);
+
       /* =========================================================================
        * 9. Boot Sequence
        * ========================================================================= */
+      syncOsShortcutHints();
+      startRelTimeTicker();
       renderAll();
       bridge.init();
     })();
