@@ -1,21 +1,35 @@
-"""Comprehensive offline-deterministic unit tests for the Cross-Modal Content Pipeline."""
+"""Comprehensive offline-deterministic unit & adversarial stress tests for the Cross-Modal Content Pipeline."""
 
 from __future__ import annotations
 
+import base64
+import io
+import re
 import wave
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw
 
-from content_space.contracts import Modality, PlatformId, VideoTier
+from content_space.contracts import (
+    CanonicalContentIR,
+    MediaAsset,
+    Modality,
+    PlatformId,
+    VideoTier,
+)
 from content_space.pipeline import (
     ContentIRParser,
     CrossModalOrchestrator,
     PodcastAudioSynthesizer,
     TieredVideoComposer,
     VisualCardRenderer,
+    chunk_x_thread,
+    encode_preview_data_url,
+    measure_text_width,
     resolve_cjk_font_path,
+    sanitize_xiaohongshu_text,
+    wrap_mixed_text,
 )
 
 SAMPLE_ARTICLE_MD = """\
@@ -371,3 +385,527 @@ async def test_orchestrator_supports_custom_text_generator_callback(tmp_path: Pa
     assert by_plat[PlatformId.CSDN].body_text.startswith("[TOC]")
     assert "```python" in by_plat[PlatformId.CSDN].body_text
     assert all(len(t) <= 275 for t in by_plat[PlatformId.X].thread_items)
+
+
+# =====================================================================
+# Sub-Swarm Deepening: Mutual Conversion, Source Assets, 9:16, MCP Previews & Hardening
+# =====================================================================
+
+
+@pytest.mark.asyncio
+async def test_micro_post_two_sentences_and_numbered_thread_expand_to_all_8_platforms(tmp_path: Path) -> None:
+    parser = ContentIRParser()
+
+    # Sub-case A: Numbered X thread round-trip parsing
+    numbered_thread = """\
+1/4 真正可持续的内容系统，核心在于先沉淀结构化语义而非盲目追热点 🧵👇
+2/4 【语义解耦】把核心洞察与渠道排版彻底分离 | 一次建模多端编译
+3/4 【复利闭环】每次读者高价值提问都反哺下一轮选题库
+4/4 TL;DR: 建立统一 Content IR 才能把个人经验变成复利资产 #ContentEngineering #Agent
+"""
+    thread_ir = parser.parse(
+        title="多智能体内容复利线程",
+        raw_text=numbered_thread,
+        source_modality=Modality.MICRO_POST_THREAD,
+    )
+    assert 3 <= len(thread_ir.sections) <= 8
+    assert any("语义解耦" in s.heading for s in thread_ir.sections)
+    assert "ContentEngineering" in thread_ir.tags
+    assert not any(s.heading.startswith("1/4") or s.heading.startswith("2/4") for s in thread_ir.sections)
+
+    # Sub-case B: Ultra-short 2-sentence fleeting idea -> rich 3-section expansion across all 8 platforms
+    two_sentences = (
+        "AI 智能体正在重塑创作者的内容生产方式。"
+        "与其在八个平台重复手工排版，不如只需输入核心想法就自动重构为图文、播客与视频。 #内容工程"
+    )
+    ir = parser.parse(
+        title="两句话撬动八平台创作",
+        raw_text=two_sentences,
+        source_modality=Modality.MICRO_POST_THREAD,
+    )
+    assert ir.source_modality == Modality.MICRO_POST_THREAD
+    assert len(ir.sections) == 3
+    for sec in ir.sections:
+        assert sec.heading
+        assert len(sec.key_points) >= 2
+        assert len(sec.body_markdown) >= 40
+        assert sec.narration_text
+
+    orchestrator = CrossModalOrchestrator(parser=parser)
+    artifacts = await orchestrator.adapt_to_platforms(
+        ir=ir,
+        platforms=list(PlatformId),
+        output_dir=tmp_path / "micro_all8",
+        video_tier=VideoTier.L1_MOTION_SLIDES,
+    )
+    by_plat = {a.platform: a for a in artifacts}
+    assert set(by_plat.keys()) == set(PlatformId)
+
+    xhs_cards = [a for a in by_plat[PlatformId.XIAOHONGSHU].assets if a.kind == "image"]
+    assert 3 <= len(xhs_cards) <= 6
+    for card in xhs_cards:
+        with Image.open(card.path) as im:
+            assert im.format == "PNG" and im.size == (1080, 1440)
+
+    xyz_wavs = [a for a in by_plat[PlatformId.XIAOYUZHOU].assets if a.kind == "audio"]
+    assert len(xyz_wavs) == 1
+    with wave.open(xyz_wavs[0].path, "rb") as wf:
+        assert (wf.getnchannels(), wf.getsampwidth(), wf.getframerate()) == (1, 2, 24000)
+        assert wf.getnframes() >= 24000 * 3
+
+    for plat in (PlatformId.BILIBILI, PlatformId.YOUTUBE):
+        vids = [a for a in by_plat[plat].assets if a.kind == "video"]
+        assert len(vids) == 1
+        assert Path(vids[0].path).read_bytes()[4:8] == b"ftyp"
+
+
+@pytest.mark.asyncio
+async def test_mutual_conversion_podcast_transcript_visual_cards_and_video_srt(tmp_path: Path) -> None:
+    parser = ContentIRParser()
+    orchestrator = CrossModalOrchestrator(parser=parser)
+
+    # Part A: Audio podcast raw transcript with timestamps, speaker labels & CN/EN fillers
+    podcast_raw = """\
+[00:00] Host: 呃，今天我们来聊，you know，那个关于跨模态工作流的话题。
+[00:12] 嘉宾：就是说，um，很多创作者其实卡在重复改稿这一步，效率很低。
+[01:05] Host: 那个，能不能拆解一下具体怎么建立统一语义中间层？
+[01:30] 嘉宾：呃，核心就是先做结构化提取，再按平台受众编译，you know，而不是复制粘贴。
+"""
+    pod_ir = parser.parse(
+        title="播客转录稿转深度文章",
+        raw_text=podcast_raw,
+        source_modality=Modality.AUDIO_PODCAST,
+    )
+    combined_pod = " ".join(
+        [pod_ir.core_thesis, *(s.body_markdown for s in pod_ir.sections), *(s.narration_text for s in pod_ir.sections)]
+    )
+    for bad in ("[00:00]", "[00:12]", "[01:05]", "[01:30]", "Host:", "嘉宾：", "呃", "就是说"):
+        assert bad not in combined_pod, f"Residual podcast artifact {bad!r} leaked into ContentIR"
+    assert not re.search(r"\b(?:um|you know)\b", combined_pod, flags=re.IGNORECASE)
+    assert "那个，" not in combined_pod and "那个关于" not in combined_pod
+    assert "跨模态工作流" in combined_pod and "统一语义中间层" in combined_pod
+
+    # Part B: Xiaohongshu VISUAL_CARDS note with P1/P2/P3 markers & hashtag wall
+    xhs_note = """\
+💡 一句话划重点：把碎片笔记沉淀为可复用的视觉卡片与深度长文
+
+✨ P1 选题捕获：每天随手记录高价值读者痛点与真实案例
+📌 P2 模块拆解：提炼三个清晰递进的视觉要点并配实拍图
+🚀 P3 多端分发：一键同步成公众号长文与视频分镜
+
+👇 你平时在实践中更关注哪一步？欢迎在评论区聊聊～
+#AI工作流[话题]# #知识管理 #内容工程
+"""
+    img_sample = tmp_path / "xhs_src.png"
+    Image.new("RGB", (600, 800), (220, 120, 80)).save(img_sample, format="PNG")
+    card_ir = parser.parse(
+        title="图卡反向转长文",
+        raw_text=xhs_note,
+        source_modality=Modality.VISUAL_CARDS,
+        source_assets=[MediaAsset(kind="image", path=str(img_sample), caption="工作台实拍图")],
+    )
+    assert "AI工作流" in card_ir.tags and "知识管理" in card_ir.tags
+    assert all("#AI工作流" not in s.body_markdown for s in card_ir.sections)
+    assert card_ir.source_assets[0].metadata.get("role") == "cover"
+    assert any("工作台实拍图" in s.visual_prompt for s in card_ir.sections)
+
+    # Part C: Video SRT / storyboard input (even with empty title="") -> visual_prompt + clean Zhihu/WeChat articles
+    srt_raw = """\
+1
+00:00:00,000 --> 00:00:03,500
+[画面] 极简暗色工作台上展示多屏内容流水线动画
+[口播] 为什么顶尖创作者能做到日更八个平台还不累？
+
+2
+00:00:03,500 --> 00:00:08,200
+[画面] Content IR 架构图发散连接到图文、播客与视频节点
+[口播] 秘密在于他们只维护一份语义中间表示，再自动编译分发。
+
+3
+00:00:08,200 --> 00:00:12,000
+[画面] 本地 FFmpeg 渲染进度条与成本门禁绿色对勾
+[口播] 日常更新用 L1 极速渲染，重点选题才启用高阶生成。
+"""
+    srt_ir = parser.parse(
+        title="",
+        raw_text=srt_raw,
+        source_modality=Modality.VIDEO_SHORT,
+    )
+    assert srt_ir.title != "1" and len(srt_ir.title) >= 4
+    assert any("极简暗色工作台" in s.visual_prompt or "Content IR 架构图" in s.visual_prompt for s in srt_ir.sections)
+    combined_srt = " ".join(s.body_markdown for s in srt_ir.sections)
+    assert "-->" not in combined_srt
+    assert "00:00:00,000" not in combined_srt
+    assert "[画面]" not in combined_srt
+    assert "[口播]" not in combined_srt
+
+    arts = await orchestrator.adapt_to_platforms(
+        ir=srt_ir,
+        platforms=[PlatformId.ZHIHU, PlatformId.WECHAT_MP],
+        output_dir=tmp_path / "srt_to_articles",
+        video_tier=VideoTier.L0_SCRIPT_BUNDLE,
+    )
+    for art in arts:
+        assert "-->" not in art.body_text
+        assert "[画面]" not in art.body_text and "[口播]" not in art.body_text
+        if art.platform == PlatformId.WECHAT_MP:
+            assert "-->" not in art.rendered_html and "[画面]" not in art.rendered_html
+
+
+@pytest.mark.asyncio
+async def test_visual_cards_covers_and_video_slides_blend_user_source_assets(tmp_path: Path) -> None:
+    # 1. Corrupt file first (must be skipped safely so valid images behind it still become cover & section photos!)
+    corrupt_path = tmp_path / "corrupt_broken.png"
+    corrupt_path.write_bytes(b"NOT_A_VALID_PNG_PAYLOAD")
+
+    # 2. High-contrast landscape RGB photo
+    landscape_path = tmp_path / "user_landscape.png"
+    land_img = Image.new("RGB", (1200, 675), (20, 180, 220))
+    ldraw = ImageDraw.Draw(land_img)
+    ldraw.rectangle((0, 0, 600, 675), fill=(255, 80, 30))
+    ldraw.ellipse((400, 150, 800, 525), fill=(250, 230, 40))
+    land_img.save(landscape_path, format="PNG")
+
+    # 3. Portrait RGBA image with real alpha transparency
+    portrait_path = tmp_path / "user_portrait_rgba.png"
+    port_img = Image.new("RGBA", (600, 1000), (0, 0, 0, 0))
+    pdraw = ImageDraw.Draw(port_img)
+    pdraw.rounded_rectangle((60, 100, 540, 900), radius=48, fill=(40, 220, 120, 185))
+    port_img.save(portrait_path, format="PNG")
+
+    # 4. Missing non-existent file path
+    missing_path = tmp_path / "does_not_exist_missing.png"
+
+    source_assets = [
+        MediaAsset(kind="image", path=str(corrupt_path), mime_type="image/png"),
+        MediaAsset(
+            kind="image",
+            path=str(landscape_path),
+            mime_type="image/png",
+            width=1200,
+            height=675,
+            caption="实拍架构白板",
+        ),
+        MediaAsset(
+            kind="image",
+            path=str(portrait_path),
+            mime_type="image/png",
+            width=600,
+            height=1000,
+            caption="移动端界面预览",
+        ),
+        MediaAsset(kind="image", path=str(missing_path), mime_type="image/png"),
+    ]
+    parser = ContentIRParser()
+    ir_without = parser.parse(title="视觉素材融合测试", raw_text="第一段介绍构图。第二段说明色彩。第三段总结排版。")
+    ir_with = parser.parse(
+        title="视觉素材融合测试",
+        raw_text="第一段介绍构图。第二段说明色彩。第三段总结排版。",
+        source_modality=Modality.VISUAL_CARDS,
+        source_assets=source_assets,
+    )
+
+    renderer = VisualCardRenderer()
+    cards_no = renderer.render_xiaohongshu_cards(ir_without, tmp_path / "cards_no")
+    cards_yes = renderer.render_xiaohongshu_cards(ir_with, tmp_path / "cards_yes")
+
+    assert cards_yes[0].metadata.get("source_image_used") is True
+    assert any(c.metadata.get("source_image_used") for c in cards_yes[1:])
+    with Image.open(cards_no[0].path).convert("RGB") as im0, Image.open(cards_yes[0].path).convert("RGB") as im1:
+        assert ImageChops.difference(im0, im1).getbbox() is not None
+
+    # Platform covers (16:9, 2.35:1, 1:1) also blend user photo cleanly
+    for plat in (PlatformId.BILIBILI, PlatformId.WECHAT_MP, PlatformId.XIAOYUZHOU):
+        cov_yes = renderer.render_platform_cover(ir_with, plat, tmp_path / "cov_yes")
+        assert cov_yes.metadata.get("source_image_used") is True
+
+    # Video slides (16:9 & 9:16) and MP4 composition blend user photos cleanly
+    composer = TieredVideoComposer(renderer=renderer)
+    slides_no = composer.render_slide_frames(ir_without, PlatformId.BILIBILI, tmp_path / "slides_no", 1280, 720)
+    slides_yes = composer.render_slide_frames(ir_with, PlatformId.BILIBILI, tmp_path / "slides_yes", 1280, 720)
+    with Image.open(slides_no[0]).convert("RGB") as s0, Image.open(slides_yes[0]).convert("RGB") as s1:
+        assert ImageChops.difference(s0, s1).getbbox() is not None
+
+    vid_res = await composer.compose_video(
+        ir=ir_with,
+        platform=PlatformId.BILIBILI,
+        output_dir=tmp_path / "vid_blend",
+        tier=VideoTier.L1_MOTION_SLIDES,
+    )
+    assert vid_res.video_asset is not None
+    assert vid_res.video_asset.metadata.get("source_image_used") is True
+    assert Path(vid_res.video_asset.path).read_bytes()[4:8] == b"ftyp"
+
+
+@pytest.mark.asyncio
+async def test_portrait_9_16_video_orchestration_and_dimensions(tmp_path: Path) -> None:
+    ir = ContentIRParser().parse(
+        title="竖屏短视频跨模态编排",
+        raw_text="核心钩子吸引停留。拆解三个关键步骤。结尾引导关注与互动。",
+    )
+    composer = TieredVideoComposer()
+    for plat in (PlatformId.YOUTUBE, PlatformId.BILIBILI):
+        slides = composer.render_slide_frames(ir, plat, tmp_path / f"slides_{plat.value}", width=720, height=1280)
+        assert len(slides) >= 3
+        for sp in slides:
+            with Image.open(sp) as im:
+                assert im.size == (720, 1280)
+
+    orchestrator = CrossModalOrchestrator(video_composer=composer)
+    artifacts = await orchestrator.adapt_to_platforms(
+        ir=ir,
+        platforms=[PlatformId.YOUTUBE, PlatformId.BILIBILI],
+        output_dir=tmp_path / "orch_9_16",
+        video_tier=VideoTier.L1_MOTION_SLIDES,
+        short_vertical=True,
+    )
+    by_plat = {a.platform: a for a in artifacts}
+    assert "#Shorts" in by_plat[PlatformId.YOUTUBE].title
+    assert "竖屏" in by_plat[PlatformId.BILIBILI].title
+
+    for art in artifacts:
+        assert art.modality == Modality.VIDEO_SHORT
+        covers = [a for a in art.assets if a.kind == "image"]
+        vids = [a for a in art.assets if a.kind == "video"]
+        assert len(covers) == 1 and (covers[0].width, covers[0].height) == (720, 1280)
+        assert len(vids) == 1 and (vids[0].width, vids[0].height) == (720, 1280)
+        assert vids[0].metadata.get("aspect_ratio") == "9:16"
+        assert Path(vids[0].path).read_bytes()[4:8] == b"ftyp"
+
+
+@pytest.mark.asyncio
+async def test_ffmpeg_windows_path_with_spaces_quotes_and_cjk(tmp_path: Path) -> None:
+    torture_dir = tmp_path / "创作空间 测试 目录 (2026)" / "Creator's Space & Media"
+    ir = ContentIRParser().parse(
+        title="特殊路径与中文编码测试",
+        raw_text="第一节验证音频合成路径。第二节验证 ffconcat 引号转义。第三节验证 H.264 MP4 封装。",
+    )
+
+    synth = PodcastAudioSynthesizer()
+    wav_path = torture_dir / "播客 音频 (ep'1 & test).wav"
+    audio_asset, engine = await synth.synthesize_audio("你好，这是特殊路径测试音频。", wav_path)
+    assert engine == "deterministic_pcm_wav"
+    assert wav_path.exists() and wav_path.stat().st_size > 100_000
+    assert audio_asset.duration_seconds is not None and audio_asset.duration_seconds >= 3.0
+
+    composer = TieredVideoComposer(audio_synth=synth)
+    res = await composer.compose_video(
+        ir=ir,
+        platform=PlatformId.BILIBILI,
+        output_dir=torture_dir,
+        tier=VideoTier.L1_MOTION_SLIDES,
+    )
+    assert res.video_asset is not None
+    mp4 = Path(res.video_asset.path)
+    assert mp4.exists() and mp4.stat().st_size > 5 * 1024
+    assert mp4.read_bytes()[4:8] == b"ftyp"
+
+
+@pytest.mark.asyncio
+async def test_mcp_preview_data_url_bounds_and_payload_budget(tmp_path: Path) -> None:
+    # Verify non-mutating RGBA high-entropy budget enforcement on public helper
+    rgba_src = Image.effect_noise((1080, 1440), 90.0).convert("RGBA")
+    preview_single = encode_preview_data_url(rgba_src, max_dim=360, quality=72, max_bytes=32_000)
+    assert rgba_src.size == (1080, 1440)  # caller image never mutated in-place
+    assert preview_single.startswith("data:image/jpeg;base64,")
+    assert len(preview_single.encode("utf-8")) <= 32_000
+
+    ir = ContentIRParser().parse(title="构建跨模态多智能体内容流水线", raw_text=SAMPLE_ARTICLE_MD)
+    orchestrator = CrossModalOrchestrator()
+    artifacts = await orchestrator.adapt_to_platforms(
+        ir=ir,
+        platforms=list(PlatformId),
+        output_dir=tmp_path / "mcp_budget",
+        video_tier=VideoTier.L1_MOTION_SLIDES,
+    )
+
+    total_bytes = 0
+    checked_count = 0
+    prefix = "data:image/jpeg;base64,"
+
+    for art in artifacts:
+        for asset in art.assets:
+            if asset.kind not in {"image", "video"}:
+                continue
+            data_url = asset.metadata.get("preview_data_url")
+            assert isinstance(data_url, str) and data_url.startswith(prefix), (
+                f"Missing/invalid preview_data_url on {art.platform.value} {asset.kind}"
+            )
+            encoded_len = len(data_url.encode("utf-8"))
+            assert encoded_len < 35 * 1024, f"preview_data_url too large: {encoded_len} bytes"
+            total_bytes += encoded_len
+            checked_count += 1
+
+            raw_jpeg = base64.b64decode(data_url[len(prefix) :], validate=True)
+            with Image.open(io.BytesIO(raw_jpeg)) as im:
+                assert im.format == "JPEG"
+                assert max(im.size) <= 360
+
+    assert checked_count >= 13
+    assert total_bytes < 180 * 1024, f"Aggregate preview_data_url budget exceeded: {total_bytes} bytes"
+
+
+def test_wechat_html_xss_sanitization() -> None:
+    payloads = [
+        "<script>alert('xss')</script>",
+        "<img src=x onerror=alert(1)>",
+        "<svg onload=alert(1)>",
+        "[malicious](javascript:alert(1))",
+        '<a href="javascript:evil()">link_label</a>',
+        '<a href="&#106;avascript:alert(1)">entity_obf</a>',
+        "[data_payload](data:text/html,<script>alert(1)</script>)",
+        "合法引用 [官方规范](https://modelcontextprotocol.io/spec_(v1)) 与内联代码 `const x = '<script>';`",
+    ]
+    joined = "\n\n".join(payloads)
+    ir = CanonicalContentIR(
+        title=payloads[0] + " 正常标题",
+        core_thesis=f"导读 {payloads[1]} {payloads[3]}",
+        raw_text=joined,
+        source_modality=Modality.ARTICLE_MARKDOWN,
+    )
+    renderer = VisualCardRenderer()
+
+    for adapted in (None, joined):
+        html_out = renderer.compile_wechat_html(ir, adapted_body=adapted)
+        low = html_out.lower()
+        assert "<script" not in low
+        assert "onerror=" not in low
+        assert "onload=" not in low
+        assert "javascript:" not in low
+        assert "data:text/html" not in low
+        assert "alert(1)" not in low
+        assert "<img " not in low
+        assert "<svg " not in low
+        assert "<a " not in low
+        # Legitimate plain labels, balanced-paren HTTPS footnote, and escaped inline code survive cleanly!
+        assert "link_label" in html_out
+        assert "https://modelcontextprotocol.io/spec_(v1)" in html_out
+        assert "&lt;script&gt;" in html_out
+
+
+@pytest.mark.asyncio
+async def test_cjk_long_token_typography_and_empty_input_resilience(tmp_path: Path) -> None:
+    renderer = VisualCardRenderer()
+    canvas = Image.new("RGB", (600, 200), "#FFFFFF")
+    draw = ImageDraw.Draw(canvas)
+    font = renderer.get_font(28, bold=False)
+
+    # Ultra-long unbroken URL BOTH alone AND after leading CJK prefix must wrap within max_width
+    for sample in (
+        "https://example.com/" + ("supercalifragilistic" * 5),
+        "前缀说明文字 https://example.com/" + ("supercalifragilistic" * 5),
+    ):
+        wrapped = wrap_mixed_text(draw, sample, font, max_width=400)
+        assert len(wrapped) >= 3
+        for line in wrapped:
+            assert measure_text_width(draw, line, font) <= 405
+
+    # CJK closing punctuation kinsoku: closing punctuation must not begin wrapped line
+    kinsoku_sample = "这是用于测试中文排版行首禁则的非常长的一句话，这里刚好出现逗号。”继续补齐一些文字！）"
+    k_lines = wrap_mixed_text(draw, kinsoku_sample, font, max_width=320)
+    for line in k_lines[1:]:
+        assert line[0] not in "，。！？；：、）》】”’", f"Line started with closing punctuation: {line!r}"
+
+    # Multi-theme rendering + ultra-long tag #1 pill collision protection
+    ir = ContentIRParser().parse(
+        title="多主题视觉渲染与超长标签防溢出测试",
+        raw_text="第一点。第二点。第三点。",
+        tags=["这是一个超级无敌长用来测试顶部胶囊不会撞到页码的标签名称_2026_ContentSpace"],
+    )
+    for theme in ("tech_noir", "sage_minimal", "unknown_fallback"):
+        cards = renderer.render_xiaohongshu_cards(ir, tmp_path / f"theme_{theme}", theme=theme)
+        assert 3 <= len(cards) <= 6
+        with Image.open(cards[0].path) as im:
+            assert im.size == (1080, 1440)
+
+    # Symbol / emoji-only and whitespace-only resilience
+    emoji_ir = ContentIRParser().parse(title="🎉🔥✨", raw_text="🚀💡🎯")
+    assert 3 <= len(emoji_ir.sections) <= 8
+    assert len(emoji_ir.tags) >= 1
+
+    blank_ir = ContentIRParser().parse(title="   ", raw_text="   \n\n  ")
+    assert blank_ir.title == "Untitled Content"
+    assert 3 <= len(blank_ir.sections) <= 8
+
+    synth = PodcastAudioSynthesizer()
+    for text_case, fname in (("", "empty.wav"), ("   ", "ws.wav"), ("🎉🔥🚀", "emoji.wav")):
+        asset, engine = await synth.synthesize_audio(text_case, tmp_path / fname)
+        assert engine == "deterministic_pcm_wav"
+        assert Path(asset.path).exists() and asset.duration_seconds == 3.0
+
+
+def test_ir_parser_decimal_numbers_rich_html_and_nested_code_fences() -> None:
+    parser = ContentIRParser()
+    ir = parser.parse(
+        title="版本号测试",
+        raw_text="Gemini 3.8 is fast. Python 3.12 improves typing.",
+    )
+    joined_points = " ".join(s.body_markdown for s in ir.sections)
+    assert "Gemini 3.8" in joined_points
+    assert "Python 3.12" in joined_points
+
+    tilde_md = "~~~~markdown\n# 假标题\n~~~\n## 还是代码块\n~~~~\n\n## 真章节\n内容。"
+    t_ir = parser.parse(title="围栏嵌套", raw_text=tilde_md)
+    assert not any("假标题" in s.heading for s in t_ir.sections)
+    assert not any("还是代码块" in s.heading for s in t_ir.sections)
+
+    rich_html_ir = parser.parse(
+        title="HTML逆向解析",
+        raw_text="<h2>第一部分</h2><p>核心段落内容。</p><h2>第二部分</h2><ul><li>要点A</li><li>要点B</li></ul><h2>第三部分</h2><p>落地闭环。</p>",
+        source_modality=Modality.RICH_HTML,
+    )
+    assert 3 <= len(rich_html_ir.sections) <= 8
+    assert any("第一部分" in s.heading for s in rich_html_ir.sections)
+
+
+def test_x_thread_limits_and_xiaohongshu_subdomain_sanitizer() -> None:
+    massive = ["A" * 500, "这是一段非常长没有换行的中文内容。" * 40]
+    items = chunk_x_thread("Hook " * 80, massive, tags=["Python", "!!!", "---", "AI"])
+    assert items[0].startswith("1/")
+    assert len(items[0]) <= 240
+    assert all(len(it) <= 275 for it in items)
+    assert all(" # " not in f" {it} " and not it.endswith(" #") for it in items)
+
+    dirty = "全网最顶级100%永久免费加微信看 docs.google.com/abc 和 GITHUB.COM/foo [恶意](javascript:alert(1))"
+    clean = sanitize_xiaohongshu_text(dirty)
+    for forbidden in ("全网最", "顶级", "100%", "永久免费", "加微信", "google.com", "github.com", "javascript:", "最"):
+        assert forbidden not in clean.lower()
+    assert "docs." not in clean.lower()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_flaky_llm_l2_downgrade_and_empty_sections(tmp_path: Path) -> None:
+    ir = ContentIRParser().parse(title="容错回退测试", raw_text="第一段。第二段。第三段。")
+
+    async def boom_generator(prompt: str, sys_inst: str, platform: PlatformId) -> tuple[str, str, float]:
+        if platform in (PlatformId.ZHIHU, PlatformId.BILIBILI):
+            raise RuntimeError("429 quota exceeded")
+        return ("   \n  ", "broken-model", 9.99)
+
+    arts = await CrossModalOrchestrator().adapt_to_platforms(
+        ir=ir,
+        platforms=list(PlatformId) + [PlatformId.ZHIHU],  # duplicate platform ID deduplicated safely
+        output_dir=tmp_path / "flaky_llm",
+        video_tier=VideoTier.L0_SCRIPT_BUNDLE,
+        text_generator=boom_generator,
+    )
+    assert len(arts) == 8
+    for art in arts:
+        assert art.model_used.startswith("deterministic-cross-modal-v1")
+        assert art.actual_cost_usd == 0.0
+        assert "429 quota exceeded" not in art.body_text
+
+    empty_ir = CanonicalContentIR(title="空章节直传", sections=[])
+    composer = TieredVideoComposer()
+    res = await composer.compose_video(
+        ir=empty_ir,
+        platform=PlatformId.YOUTUBE,
+        output_dir=tmp_path / "l2_downgrade",
+        tier=VideoTier.L2_GENERATIVE_AI,
+        approved_high_cost=False,
+        fallback_on_unapproved=True,
+    )
+    assert res.tier == VideoTier.L1_MOTION_SLIDES
+    assert res.video_asset is not None
+    assert "downgraded" in res.video_asset.metadata.get("l2_fallback_note", "").lower()
+    assert Path(res.video_asset.path).read_bytes()[4:8] == b"ftyp"

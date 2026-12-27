@@ -4,6 +4,7 @@ Coordinates ``ContentIRParser``, ``VisualCardRenderer``, ``PodcastAudioSynthesiz
 and ``TieredVideoComposer`` with platform-tailored deterministic + optional LLM
 rewriters across all 8 first-class platforms:
 ``zhihu``, ``xiaohongshu``, ``bilibili``, ``x``, ``csdn``, ``wechat_mp``, ``xiaoyuzhou``, ``youtube``.
+Supports both 16:9 landscape HD (`1280x720`) and 9:16 vertical Shorts (`720x1280`) video packages.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from content_space.contracts import (
     AdaptedArtifact,
     CanonicalContentIR,
     ConnectorMode,
+    ContentSection,
     Modality,
     PlatformId,
     VideoTier,
@@ -50,10 +52,27 @@ _XHS_FORBIDDEN_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("最", "很"),
 )
 
-_URL_STRIP_RE = re.compile(r"https?://[^\s<>)\]]+|www\.[^\s<>)\]]+", re.IGNORECASE)
-_MD_LINK_TO_TEXT_RE = re.compile(r"\[([^\]]+)\]\((?:https?://|www\.)[^\s)]+\)", re.IGNORECASE)
+_DANGEROUS_HTML_BLOCK_RE = re.compile(
+    r"<(script|style|svg|math|iframe|object|embed|noscript|template)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
 _HTML_LINK_TO_TEXT_RE = re.compile(r"<a\b[^>]*>(.*?)</a>", re.IGNORECASE | re.DOTALL)
-_FENCED_CODE_DETECT_RE = re.compile(r"(?:`{3,}|~{3,})[\w.+-]*\n.*?(?:`{3,}|~{3,})", re.DOTALL)
+_ANY_RAW_TAG_RE = re.compile(
+    r"""</?[A-Za-z][A-Za-z0-9:-]*(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*/?>""",
+    re.DOTALL,
+)
+_MD_IMAGE_ANY_RE = re.compile(r"!\[([^\]]*)\]\(\s*(?:[^()\s]|\([^()\s]*\))*\s*\)")
+_MD_LINK_ANY_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(\s*(?:[^()\s]|\([^()\s]*\))*\s*\)")
+_URL_STRIP_RE = re.compile(r"https?://[^\s<>)\]]+|www\.[^\s<>)\]]+", re.IGNORECASE)
+_DANGEROUS_SCHEME_RE = re.compile(
+    r"(?:javascript|vbscript)\s*:[^\s<>\"')]*|data\s*:\s*text/html[^\s<>\"')]*",
+    re.IGNORECASE,
+)
+_DOMAIN_TOKEN_RE = re.compile(
+    r"\b(?:[a-zA-Z0-9-]+\.)+(?:com|cn|io|org|net|dev|ai|co|me|ly|be)(?:/[^\s]*)?",
+    re.IGNORECASE,
+)
+_FENCED_CODE_DETECT_RE = re.compile(r"(`{3,}|~{3,})[\w.+-]*\n.*?\1", re.DOTALL)
 
 _DEFAULT_CONNECTOR_MODES: dict[PlatformId, ConnectorMode] = {
     PlatformId.ZHIHU: ConnectorMode.EXPORT_BUNDLE,
@@ -67,23 +86,24 @@ _DEFAULT_CONNECTOR_MODES: dict[PlatformId, ConnectorMode] = {
 }
 
 
-def sanitize_xiaohongshu_text(text: str) -> str:
-    """Strip external links and replace Xiaohongshu forbidden superlatives/diversion words."""
-    cleaned = _HTML_LINK_TO_TEXT_RE.sub(r"\1", text or "")
-    cleaned = _MD_LINK_TO_TEXT_RE.sub(r"\1", cleaned)
+def strip_raw_urls(text: str) -> str:
+    """Convert Markdown/HTML links to clean plain text and remove raw URLs & dangerous markup."""
+    cleaned = _DANGEROUS_HTML_BLOCK_RE.sub("", text or "")
+    cleaned = _HTML_LINK_TO_TEXT_RE.sub(r"\1", cleaned)
+    cleaned = _ANY_RAW_TAG_RE.sub("", cleaned)
+    cleaned = _MD_IMAGE_ANY_RE.sub(r"\1", cleaned)
+    cleaned = _MD_LINK_ANY_RE.sub(r"\1", cleaned)
     cleaned = _URL_STRIP_RE.sub("", cleaned)
-    for bad, good in _XHS_FORBIDDEN_REPLACEMENTS:
-        cleaned = cleaned.replace(bad, good)
-    # Remove accidental domain-like tokens (e.g. github.com/foo)
-    cleaned = re.sub(r"\b[a-zA-Z0-9-]+\.(?:com|cn|io|org|net|dev|ai)(?:/[^\s]*)?", "", cleaned)
+    cleaned = _DANGEROUS_SCHEME_RE.sub("", cleaned)
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
-def strip_raw_urls(text: str) -> str:
-    """Convert Markdown/HTML links to clean plain text and remove raw http(s) URLs."""
-    cleaned = _HTML_LINK_TO_TEXT_RE.sub(r"\1", text or "")
-    cleaned = _MD_LINK_TO_TEXT_RE.sub(r"\1", cleaned)
-    cleaned = _URL_STRIP_RE.sub("", cleaned)
+def sanitize_xiaohongshu_text(text: str) -> str:
+    """Strip external links/domains and replace Xiaohongshu forbidden superlatives/diversion words."""
+    cleaned = strip_raw_urls(text)
+    for bad, good in _XHS_FORBIDDEN_REPLACEMENTS:
+        cleaned = cleaned.replace(bad, good)
+    cleaned = _DOMAIN_TOKEN_RE.sub("", cleaned)
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
@@ -91,7 +111,6 @@ def chunk_x_thread(lead_hook: str, body_segments: list[str], tags: list[str]) ->
     """Chunk content into numbered X thread items where ``1/N`` <= 240 chars and ALL items <= 275 chars."""
     raw_chunks: list[str] = []
 
-    # Reserve 10 chars for prefix like "12/12 "
     lead_budget = 228
     item_budget = 262
 
@@ -106,7 +125,6 @@ def chunk_x_thread(lead_hook: str, body_segments: list[str], tags: list[str]) ->
         if not text:
             continue
         while len(text) > item_budget:
-            # Split at last sentence or space boundary before item_budget
             window = text[:item_budget]
             split_at = max(
                 window.rfind("。"),
@@ -131,8 +149,15 @@ def chunk_x_thread(lead_hook: str, body_segments: list[str], tags: list[str]) ->
     if not raw_chunks:
         raw_chunks = ["Key takeaways & structured breakdown."]
 
-    # Append compact hashtags to final post if space permits, else add final summary post
-    hashtag_suffix = " ".join(f"#{re.sub(r'[^0-9A-Za-z_\u4e00-\u9fff]', '', t)}" for t in tags[:3] if t.strip())
+    clean_tag_tokens: list[str] = []
+    for t in tags:
+        san = re.sub(r"[^0-9A-Za-z_\u4e00-\u9fff]", "", t or "")
+        if san:
+            clean_tag_tokens.append(san)
+        if len(clean_tag_tokens) >= 3:
+            break
+
+    hashtag_suffix = " ".join(f"#{tok}" for tok in clean_tag_tokens)
     if hashtag_suffix:
         if len(raw_chunks[-1]) + 1 + len(hashtag_suffix) <= item_budget:
             raw_chunks[-1] = f"{raw_chunks[-1]} {hashtag_suffix}".strip()
@@ -163,13 +188,40 @@ class CrossModalOrchestrator:
     ) -> None:
         self.parser = parser or ContentIRParser()
         self.visual_renderer = visual_renderer or VisualCardRenderer()
-        self.audio_synthesizer = audio_synthesizer or PodcastAudioSynthesizer(
-            # stateless synthesizer
-        )
+        self.audio_synthesizer = audio_synthesizer or PodcastAudioSynthesizer()
         self.video_composer = video_composer or TieredVideoComposer(
             renderer=self.visual_renderer,
             audio_synth=self.audio_synthesizer,
         )
+
+    @staticmethod
+    def _resolve_short_vertical(
+        short_vertical: bool,
+        video_aspect_ratio: str,
+        ir: CanonicalContentIR,
+    ) -> bool:
+        if short_vertical:
+            return True
+        ratio = (video_aspect_ratio or "16:9").strip().lower()
+        if ratio in {"9:16", "vertical", "portrait", "short", "shorts"}:
+            return True
+        if ratio == "auto":
+            return ir.source_modality == Modality.VIDEO_SHORT
+        return False
+
+    @staticmethod
+    def _ensure_sections(ir: CanonicalContentIR) -> CanonicalContentIR:
+        """Guarantee non-empty sections even if caller passed a raw hand-built ``CanonicalContentIR``."""
+        if ir.sections:
+            return ir
+        seed = ir.core_thesis or ir.raw_text or ir.title
+        fallback_sec = ContentSection(
+            heading=ir.title,
+            key_points=[seed],
+            body_markdown=ir.raw_text or seed,
+            narration_text=seed,
+        )
+        return ir.model_copy(update={"sections": [fallback_sec]})
 
     async def adapt_to_platforms(
         self,
@@ -181,11 +233,13 @@ class CrossModalOrchestrator:
         gemini_api_key: str | None = None,
         allow_live_media_api: bool = False,
         approved_high_cost: bool = False,
+        short_vertical: bool = False,
+        video_aspect_ratio: str = "16:9",
     ) -> list[AdaptedArtifact]:
         """Adapt a ``CanonicalContentIR`` into publish-ready ``AdaptedArtifact`` bundles for ``platforms``."""
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
-        target_platforms = list(platforms) if platforms else list(PlatformId)
+        target_platforms = list(dict.fromkeys(platforms)) if platforms else list(PlatformId)
 
         tasks = [
             self.adapt_single_platform(
@@ -197,6 +251,8 @@ class CrossModalOrchestrator:
                 gemini_api_key=gemini_api_key,
                 allow_live_media_api=allow_live_media_api,
                 approved_high_cost=approved_high_cost,
+                short_vertical=short_vertical,
+                video_aspect_ratio=video_aspect_ratio,
             )
             for platform in target_platforms
         ]
@@ -212,9 +268,13 @@ class CrossModalOrchestrator:
         gemini_api_key: str | None = None,
         allow_live_media_api: bool = False,
         approved_high_cost: bool = False,
+        short_vertical: bool = False,
+        video_aspect_ratio: str = "16:9",
     ) -> AdaptedArtifact:
         """Adapt ``ir`` to a single ``PlatformId`` with full cross-modal asset synthesis."""
         platform_dir.mkdir(parents=True, exist_ok=True)
+        ready_ir = self._ensure_sections(ir)
+        is_vertical = self._resolve_short_vertical(short_vertical, video_aspect_ratio, ready_ir)
 
         dispatch = {
             PlatformId.ZHIHU: self._adapt_zhihu,
@@ -228,13 +288,14 @@ class CrossModalOrchestrator:
         }
         handler = dispatch[platform]
         return await handler(
-            ir=ir,
+            ir=ready_ir,
             platform_dir=platform_dir,
             video_tier=video_tier,
             text_generator=text_generator,
             gemini_api_key=gemini_api_key,
             allow_live_media_api=allow_live_media_api,
             approved_high_cost=approved_high_cost,
+            short_vertical=is_vertical,
         )
 
     async def _maybe_generate_llm_text(
@@ -350,15 +411,14 @@ class CrossModalOrchestrator:
             f"标题：{ir.title}\n核心洞察：{ir.core_thesis}\n章节：{[s.heading for s in ir.sections]}",
         )
 
-        # Strictly <= 20 chars punchy hook title without forbidden words or external links
         clean_base_title = sanitize_xiaohongshu_text(ir.title)
         clean_base_title = re.sub(r"[：:｜|—\-]+", " ", clean_base_title).strip()
-        if len(clean_base_title) <= 16:
+        if not clean_base_title:
+            title = "核心干货图卡拆解"
+        elif len(clean_base_title) <= 16:
             title = f"{clean_base_title}干货拆解"[:20]
         else:
             title = clean_base_title[:20]
-        if not title:
-            title = "核心干货图卡拆解"
 
         clean_tags = [
             re.sub(r"\s+", "", sanitize_xiaohongshu_text(t))
@@ -378,13 +438,12 @@ class CrossModalOrchestrator:
 
         if llm_text:
             body_core = sanitize_xiaohongshu_text(llm_text)
-            # Remove any excess hashtags before appending controlled <=10 tags
             body_core = re.sub(r"(?:#[\w\u4e00-\u9fff]+\s*){3,}$", "", body_core).strip()
             body = f"{body_core[:780]}\n\n{hashtags_line}".strip()
         else:
             thesis_clean = sanitize_xiaohongshu_text(ir.core_thesis or ir.title)
             para_lines = [
-                f"✨ 把「{clean_base_title[:18]}」浓缩成 {len(cards)} 张高密度知识图卡，建议先收藏慢慢看！",
+                f"✨ 把「{(clean_base_title or '本期核心干货')[:18]}」浓缩成 {len(cards)} 张高密度知识图卡，建议先收藏慢慢看！",
                 "",
                 f"💡 一句话划重点：{thesis_clean}",
                 "",
@@ -424,7 +483,7 @@ class CrossModalOrchestrator:
         )
 
     # ------------------------------------------------------------------
-    # Platform 3: Bilibili (B站 - <=80-char title + 前5秒高能看点 + 弹幕互动 + MP4)
+    # Platform 3: Bilibili (B站 - 16:9 HD or 9:16 竖屏 + 看点 + 弹幕互动 + MP4)
     # ------------------------------------------------------------------
 
     async def _adapt_bilibili(
@@ -436,13 +495,15 @@ class CrossModalOrchestrator:
         gemini_api_key: str | None,
         allow_live_media_api: bool,
         approved_high_cost: bool,
+        short_vertical: bool = False,
+        **_kwargs: object,
     ) -> AdaptedArtifact:
         video_res = await self.video_composer.compose_video(
             ir=ir,
             platform=PlatformId.BILIBILI,
             output_dir=platform_dir,
             tier=video_tier,
-            short_vertical=False,
+            short_vertical=short_vertical,
             approved_high_cost=approved_high_cost,
             allow_live_api=allow_live_media_api,
             gemini_api_key=gemini_api_key,
@@ -455,7 +516,11 @@ class CrossModalOrchestrator:
             f"标题：{ir.title}\n主旨：{ir.core_thesis}\n章节：\n{video_res.chapters_text}",
         )
 
-        raw_bili_title = f"【硬核拆解】{ir.title}：一文看懂底层逻辑与实战全流程！"
+        raw_bili_title = (
+            f"【竖屏速览】{ir.title}：一分钟看懂底层逻辑与核心抓手！"
+            if short_vertical
+            else f"【硬核拆解】{ir.title}：一文看懂底层逻辑与实战全流程！"
+        )
         title = raw_bili_title[:80]
         thesis = strip_markdown_to_plain(ir.core_thesis) or ir.title
         hook = f"【前5秒高能看点】为什么大多数人在「{ir.title[:22]}」上频频踩坑？核心答案就在这一句：{thesis[:70]}"
@@ -490,7 +555,7 @@ class CrossModalOrchestrator:
         return AdaptedArtifact(
             content_id=ir.id,
             platform=PlatformId.BILIBILI,
-            modality=Modality.VIDEO_LANDSCAPE,
+            modality=Modality.VIDEO_SHORT if short_vertical else Modality.VIDEO_LANDSCAPE,
             title=title,
             subtitle_or_hook=hook,
             body_text=body,
@@ -590,7 +655,6 @@ class CrossModalOrchestrator:
         title = ir.title if len(ir.title) <= 80 else ir.title[:79] + "…"
         thesis = strip_markdown_to_plain(ir.core_thesis) or ir.title
 
-        # Synthesize architecture code snippet if source article had no code blocks
         existing_snippets = [s.code_snippet for s in ir.sections if s.code_snippet]
         synthesized_arch_block = (
             "```python\n"
@@ -691,15 +755,14 @@ class CrossModalOrchestrator:
             f"标题：{ir.title}\n导读：{ir.core_thesis}\n原文：\n{ir.raw_text[:4500]}",
         )
 
-        title = ir.title if len(ir.title) <= 64 else ir.title[:63] + "…"
+        clean_title_base = strip_raw_urls(ir.title) or "精选长文导读"
+        title = clean_title_base if len(clean_title_base) <= 64 else clean_title_base[:63] + "…"
         markdown_for_html = llm_text if llm_text else None
         rendered_html = self.visual_renderer.compile_wechat_html(ir, adapted_body=markdown_for_html)
 
-        # Save standalone HTML preview file into platform_dir
         html_file = platform_dir / "wechat_article.html"
         html_file.write_text(rendered_html, encoding="utf-8")
 
-        # Clean plain/markdown prose for body_text strictly free of raw URLs
         if llm_text:
             clean_prose = strip_raw_urls(llm_text)
         else:
@@ -784,7 +847,7 @@ class CrossModalOrchestrator:
         )
 
     # ------------------------------------------------------------------
-    # Platform 8: YouTube (Bilingual/SEO Title + 00:00 Chapters + 16:9 + MP4)
+    # Platform 8: YouTube (16:9 HD or 9:16 Shorts + 00:00 Chapters + MP4)
     # ------------------------------------------------------------------
 
     async def _adapt_youtube(
@@ -796,13 +859,15 @@ class CrossModalOrchestrator:
         gemini_api_key: str | None,
         allow_live_media_api: bool,
         approved_high_cost: bool,
+        short_vertical: bool = False,
+        **_kwargs: object,
     ) -> AdaptedArtifact:
         video_res = await self.video_composer.compose_video(
             ir=ir,
             platform=PlatformId.YOUTUBE,
             output_dir=platform_dir,
             tier=video_tier,
-            short_vertical=False,
+            short_vertical=short_vertical,
             approved_high_cost=approved_high_cost,
             allow_live_api=allow_live_media_api,
             gemini_api_key=gemini_api_key,
@@ -816,12 +881,21 @@ class CrossModalOrchestrator:
         )
 
         top_en_tag = next((t for t in ir.tags if re.match(r"^[A-Za-z0-9.+-]+$", t)), "Deep Dive")
-        yt_title = f"{ir.title} | {top_en_tag} Complete Guide"
-        if len(yt_title) > 96:
-            yt_title = yt_title[:95] + "…"
+        if short_vertical:
+            base_yt = f"{ir.title} | {top_en_tag}"
+            if len(base_yt) > 87:
+                base_yt = base_yt[:86] + "…"
+            yt_title = f"{base_yt} #Shorts"
+        else:
+            yt_title = f"{ir.title} | {top_en_tag} Complete Guide"
+            if len(yt_title) > 96:
+                yt_title = yt_title[:95] + "…"
 
         thesis = strip_markdown_to_plain(ir.core_thesis) or ir.title
-        hashtags = " ".join(f"#{re.sub(r'\s+', '', t)}" for t in ir.tags[:5])
+        tag_tokens = [f"#{re.sub(r'\s+', '', t)}" for t in ir.tags[:5] if re.sub(r"\s+", "", t)]
+        if short_vertical and "#Shorts" not in tag_tokens:
+            tag_tokens.insert(0, "#Shorts")
+        hashtags = " ".join(tag_tokens)
 
         if llm_text:
             description = llm_text
@@ -834,7 +908,7 @@ class CrossModalOrchestrator:
             )
             description = "\n".join(
                 [
-                    f"In this deep-dive video, we break down {ir.title}.",
+                    f"In this {'YouTube Short' if short_vertical else 'deep-dive video'}, we break down {ir.title}.",
                     f"Core Insight: {thesis}",
                     "",
                     "📌 Key Takeaways:",
@@ -851,7 +925,7 @@ class CrossModalOrchestrator:
         return AdaptedArtifact(
             content_id=ir.id,
             platform=PlatformId.YOUTUBE,
-            modality=Modality.VIDEO_LANDSCAPE,
+            modality=Modality.VIDEO_SHORT if short_vertical else Modality.VIDEO_LANDSCAPE,
             title=yt_title,
             subtitle_or_hook=thesis[:140],
             body_text=description,

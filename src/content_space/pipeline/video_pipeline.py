@@ -1,10 +1,10 @@
-"""Three-Tier Cost-Controlled Video Synthesis Engine for Bilibili & YouTube.
+"""Three-Tier Cost-Controlled Video Synthesis Engine for Bilibili & YouTube (16:9 & 9:16).
 
 Tiers:
 - ``L0_SCRIPT_BUNDLE``: Platform cover PNG + storyboard Markdown/JSON + timestamped ``00:00`` chapters.
-- ``L1_MOTION_SLIDES``: Pillow-rendered 1280x720 (16:9) or 720x1280 (9:16 Shorts) cinematic slides
-  with burned-in subtitle bar & progress bar + synthesized WAV voiceover -> encoded via ``imageio_ffmpeg``
-  into a standards-compliant H.264 + AAC ``.mp4`` video file in ~1 second.
+- ``L1_MOTION_SLIDES``: Pillow-rendered 1280x720 (16:9) or 720x1280 (9:16 Portrait/Shorts) cinematic
+  slides with optional user ``source_assets`` visual panels, burned-in subtitle bar & progress bar +
+  synthesized WAV voiceover -> encoded via ``imageio_ffmpeg`` into an H.264 + AAC ``.mp4`` video file.
 - ``L2_GENERATIVE_AI``: Strict cost-gate enforcement (raises ``PermissionError`` unless
   ``approved_high_cost=True``), calling ``gemini-omni-1.2-flash`` via ``google.genai`` Interactions API
   when live API is enabled and falling back gracefully to L1 MP4 when offline/sandboxed.
@@ -27,6 +27,7 @@ from content_space.contracts import (
     CanonicalContentIR,
     ContentSection,
     MediaAsset,
+    Modality,
     PlatformId,
     VideoTier,
 )
@@ -37,7 +38,9 @@ from content_space.pipeline.audio_pipeline import (
 )
 from content_space.pipeline.ir_parser import strip_markdown_to_plain
 from content_space.pipeline.visual_renderer import (
+    ASSET_PREVIEW_MAX_BYTES,
     VisualCardRenderer,
+    encode_preview_data_url,
     measure_text_width,
     wrap_mixed_text,
 )
@@ -86,9 +89,16 @@ class TieredVideoComposer:
         gemini_api_key: str | None = None,
         voiceover_asset: MediaAsset | None = None,
         fallback_on_unapproved: bool = False,
+        video_aspect_ratio: str | None = None,
     ) -> VideoCompositionResult:
-        """Compose video package according to ``VideoTier`` and cost-gate approval."""
-        # Enforce L2 Cost Gate upfront before doing expensive work
+        """Compose video package according to ``VideoTier``, orientation (16:9 or 9:16), and cost gate."""
+        if video_aspect_ratio:
+            ratio_norm = video_aspect_ratio.strip().lower()
+            if ratio_norm in {"9:16", "vertical", "portrait", "short", "shorts"}:
+                short_vertical = True
+            elif ratio_norm == "auto" and ir.source_modality == Modality.VIDEO_SHORT:
+                short_vertical = True
+
         unapproved_fallback_note = ""
         effective_tier = tier
         if tier == VideoTier.L2_GENERATIVE_AI and not approved_high_cost:
@@ -153,6 +163,7 @@ class TieredVideoComposer:
                         output_mp4=mp4_file,
                         short_vertical=short_vertical,
                         api_key=gemini_api_key.strip(),
+                        fallback_preview_url=cover_asset.metadata.get("preview_data_url"),
                     )
                     return VideoCompositionResult(
                         tier=VideoTier.L2_GENERATIVE_AI,
@@ -180,9 +191,12 @@ class TieredVideoComposer:
                 )
 
         # L1 (or L2 offline fallback): Render slide PNGs + WAV voiceover + encode H.264/AAC MP4 via ffmpeg
+        sections_for_narration = list(ir.sections) or [
+            ContentSection(heading=ir.title, key_points=[ir.core_thesis or ir.title], narration_text=ir.title)
+        ]
         narration_full = " ".join(
             strip_markdown_to_plain(sec.narration_text or sec.body_markdown or sec.heading)
-            for sec in ir.sections
+            for sec in sections_for_narration
         )
         if voiceover_asset is not None and Path(voiceover_asset.path).exists():
             audio_asset = voiceover_asset
@@ -197,6 +211,9 @@ class TieredVideoComposer:
             )
 
         slides_dir = out_path / f"{platform.value}_slides"
+        cover_user_img, section_user_imgs = self.renderer.resolve_user_images(ir)
+        source_image_used = bool(cover_user_img is not None or section_user_imgs)
+
         slide_paths = await asyncio.to_thread(
             self.render_slide_frames,
             ir=ir,
@@ -213,7 +230,7 @@ class TieredVideoComposer:
         )
         mp4_path = out_path / mp4_filename
         total_audio_sec = float(audio_asset.duration_seconds or 5.0)
-        section_weights = [max(2.0, float(sec.estimated_seconds or 5.0)) for sec in ir.sections]
+        section_weights = [max(2.0, float(sec.estimated_seconds or 5.0)) for sec in sections_for_narration]
 
         await asyncio.to_thread(
             self.encode_motion_slides_mp4,
@@ -224,12 +241,24 @@ class TieredVideoComposer:
             output_mp4=mp4_path,
         )
 
+        # Build compact JPEG base64 poster preview from rendered Slide 01 for MCP App live preview
+        poster_data_url = cover_asset.metadata.get("preview_data_url", "")
+        if slide_paths and slide_paths[0].is_file():
+            try:
+                with Image.open(slide_paths[0]) as slide0_im:
+                    poster_data_url = encode_preview_data_url(slide0_im, max_bytes=ASSET_PREVIEW_MAX_BYTES)
+            except Exception:
+                pass
+
         video_meta: dict[str, Any] = {
-            "tier": tier.value,
+            "tier": effective_tier.value,
+            "requested_tier": tier.value,
             "encoded_via": "imageio_ffmpeg_libx264_aac",
             "audio_engine": audio_engine,
             "slide_count": len(slide_paths),
             "aspect_ratio": "9:16" if short_vertical else "16:9",
+            "source_image_used": source_image_used,
+            "preview_data_url": poster_data_url,
         }
         if l2_fallback_note:
             video_meta["l2_fallback_note"] = l2_fallback_note
@@ -267,6 +296,13 @@ class TieredVideoComposer:
         platform: PlatformId,
     ) -> tuple[str, str, dict[str, Any]]:
         """Generate ``00:00`` timestamped chapters plus detailed storyboard Markdown & JSON."""
+        sections = list(ir.sections) or [
+            ContentSection(
+                heading=ir.title,
+                key_points=[ir.core_thesis or ir.title],
+                narration_text=ir.core_thesis or ir.title,
+            )
+        ]
         chapters: list[str] = []
         scenes_json: list[dict[str, Any]] = []
         md_lines = [
@@ -277,11 +313,11 @@ class TieredVideoComposer:
         ]
 
         cumulative = 0.0
-        for idx, sec in enumerate(ir.sections, start=1):
+        for idx, sec in enumerate(sections, start=1):
             ts = format_mmss(0.0 if idx == 1 else cumulative)
             chapters.append(f"{ts} {sec.heading}")
-            dur = max(6.0, float(sec.estimated_seconds or 8.0))
-            narration = strip_markdown_to_plain(sec.narration_text or sec.body_markdown)
+            dur = max(4.0, float(sec.estimated_seconds or 8.0))
+            narration = strip_markdown_to_plain(sec.narration_text or sec.body_markdown or sec.heading)
 
             scenes_json.append(
                 {
@@ -324,7 +360,7 @@ class TieredVideoComposer:
         width: int = 1280,
         height: int = 720,
     ) -> list[Path]:
-        """Render cinematic slide PNG frames with dark backdrop, bullets, subtitle bar & progress bar."""
+        """Render cinematic 16:9 or 9:16 slide PNG frames with optional user photo panels & burned subtitles."""
         slides_dir.mkdir(parents=True, exist_ok=True)
         accent = "#FB7299" if platform == PlatformId.BILIBILI else "#FF3B30"
         accent_rgb = (251, 114, 153) if platform == PlatformId.BILIBILI else (255, 59, 48)
@@ -333,6 +369,7 @@ class TieredVideoComposer:
         ]
         total = len(sections)
         is_portrait = height > width
+        cover_user_asset, section_user_images = self.renderer.resolve_user_images(ir)
         slide_paths: list[Path] = []
 
         for idx, sec in enumerate(sections, start=1):
@@ -340,7 +377,6 @@ class TieredVideoComposer:
             overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
             odraw = ImageDraw.Draw(overlay)
 
-            # Soft cinematic ambient glow shapes
             odraw.ellipse(
                 (int(width * 0.65), -int(height * 0.25), int(width * 1.15), int(height * 0.45)),
                 fill=(*accent_rgb, 34),
@@ -353,14 +389,13 @@ class TieredVideoComposer:
             pad_x = 56 if is_portrait else 80
             top_y = 54 if is_portrait else 46
 
-            # Semi-transparent bottom subtitle bar
-            sub_bar_h = 190 if is_portrait else 132
-            sub_bar_bottom = height - (44 if is_portrait else 32)
+            sub_bar_h = 186 if is_portrait else 130
+            sub_bar_bottom = height - (42 if is_portrait else 32)
             sub_bar_top = sub_bar_bottom - sub_bar_h
             odraw.rounded_rectangle(
                 (pad_x - 16, sub_bar_top, width - pad_x + 16, sub_bar_bottom),
                 radius=18,
-                fill=(7, 10, 17, 214),
+                fill=(7, 10, 17, 216),
                 outline=(255, 255, 255, 36),
                 width=2,
             )
@@ -381,20 +416,78 @@ class TieredVideoComposer:
             if not is_portrait:
                 draw.text((width - pad_x - dw, top_y + 9), doc_short, fill="#94A3B8", font=font_doc)
 
+            sec_asset = section_user_images.get(idx - 1) or (cover_user_asset if idx == 1 else None)
+            content_max_w = width - pad_x * 2
+
+            # Landscape 16:9 optional right-hand framed visual panel
+            landscape_photo: Image.Image | None = None
+            if not is_portrait and sec_asset is not None:
+                pw_box, ph_box = 424, 386
+                landscape_photo = self.renderer.load_and_frame_user_image(
+                    sec_asset,
+                    target_size=(pw_box, ph_box),
+                    radius=20,
+                    matte_hex="#1E2638",
+                )
+                if landscape_photo is not None:
+                    px_box = width - pad_x - pw_box
+                    py_box = top_y + 70
+                    composed.paste(landscape_photo, (px_box, py_box), landscape_photo)
+                    draw.rounded_rectangle(
+                        (px_box, py_box, px_box + pw_box, py_box + ph_box),
+                        radius=20,
+                        outline=accent,
+                        width=2,
+                    )
+                    if sec_asset.caption:
+                        self.renderer.draw_image_caption_pill(
+                            composed,
+                            (px_box, py_box, px_box + pw_box, py_box + ph_box),
+                            sec_asset.caption,
+                        )
+                        draw = ImageDraw.Draw(composed)
+                    content_max_w = width - pad_x * 2 - pw_box - 36
+
             # Section Heading
-            heading_size = 44 if is_portrait else 46
+            heading_size = 40 if (is_portrait and sec_asset is not None) else (44 if is_portrait else (42 if landscape_photo else 46))
             font_heading = self.renderer.get_font(heading_size, bold=True)
-            h_lines = wrap_mixed_text(draw, sec.heading, font_heading, max_width=width - pad_x * 2, max_lines=2)
-            cursor_y = top_y + 68
+            h_lines = wrap_mixed_text(draw, sec.heading, font_heading, max_width=content_max_w, max_lines=2)
+            cursor_y = top_y + 66
             for hline in h_lines:
                 draw.text((pad_x, cursor_y), hline, fill="#F8FAFC", font=font_heading)
-                cursor_y += int(heading_size * 1.30)
+                cursor_y += int(heading_size * 1.28)
 
-            draw.rectangle((pad_x, cursor_y + 6, pad_x + 88, cursor_y + 12), fill=accent)
-            cursor_y += 32
+            draw.rectangle((pad_x, cursor_y + 4, pad_x + 88, cursor_y + 10), fill=accent)
+            cursor_y += 28
+
+            # Portrait 9:16 optional upper-middle framed visual panel
+            if is_portrait and sec_asset is not None:
+                pw_p, ph_p = width - pad_x * 2, 320
+                portrait_photo = self.renderer.load_and_frame_user_image(
+                    sec_asset,
+                    target_size=(pw_p, ph_p),
+                    radius=20,
+                    matte_hex="#1E2638",
+                )
+                if portrait_photo is not None:
+                    composed.paste(portrait_photo, (pad_x, cursor_y), portrait_photo)
+                    draw.rounded_rectangle(
+                        (pad_x, cursor_y, pad_x + pw_p, cursor_y + ph_p),
+                        radius=20,
+                        outline=accent,
+                        width=2,
+                    )
+                    if sec_asset.caption:
+                        self.renderer.draw_image_caption_pill(
+                            composed,
+                            (pad_x, cursor_y, pad_x + pw_p, cursor_y + ph_p),
+                            sec_asset.caption,
+                        )
+                        draw = ImageDraw.Draw(composed)
+                    cursor_y += ph_p + 24
 
             # Key Bullets
-            bullet_font_size = 27 if is_portrait else 28
+            bullet_font_size = 25 if (sec_asset is not None) else (27 if is_portrait else 28)
             font_bullet = self.renderer.get_font(bullet_font_size, bold=False)
             font_bnum = self.renderer.get_font(22, bold=True)
             points = sec.key_points[: (4 if is_portrait else 3)] or [ir.core_thesis or sec.heading]
@@ -405,11 +498,11 @@ class TieredVideoComposer:
                     draw,
                     clean_pt,
                     font_bullet,
-                    max_width=width - pad_x * 2 - 74,
+                    max_width=content_max_w - 72,
                     max_lines=2,
                 )
-                row_h = max(56, len(pt_lines) * int(bullet_font_size * 1.38) + 18)
-                if cursor_y + row_h > sub_bar_top - 18:
+                row_h = max(54, len(pt_lines) * int(bullet_font_size * 1.36) + 16)
+                if cursor_y + row_h > sub_bar_top - 16:
                     break
 
                 draw.rounded_rectangle(
@@ -426,7 +519,7 @@ class TieredVideoComposer:
                 by = cursor_y + 4
                 for pline in pt_lines:
                     draw.text((pad_x + 62, by), pline, fill="#E2E8F0", font=font_bullet)
-                    by += int(bullet_font_size * 1.36)
+                    by += int(bullet_font_size * 1.35)
 
                 cursor_y += row_h + 12
 
@@ -440,7 +533,7 @@ class TieredVideoComposer:
                 max_width=width - pad_x * 2,
                 max_lines=3 if is_portrait else 2,
             )
-            sy = sub_bar_top + 22
+            sy = sub_bar_top + 20
             for sline in sub_lines:
                 sw = measure_text_width(draw, sline, font_sub)
                 sx = (width - sw) / 2.0
@@ -467,31 +560,50 @@ class TieredVideoComposer:
         total_audio_seconds: float,
         output_mp4: Path,
     ) -> Path:
-        """Encode slide PNG frames + WAV voiceover into an H.264 + AAC MP4 using ``imageio_ffmpeg``."""
+        """Encode slide PNG frames + WAV voiceover into an H.264 + AAC MP4 using ``imageio_ffmpeg``.
+
+        Runs with ``cwd=output_mp4.resolve().parent``, relative POSIX ``ffconcat`` entries, and explicit
+        UTF-8 subprocess decoding so Windows directories containing Chinese characters, spaces,
+        parentheses, ampersands, and apostrophes never fail or trigger CP936 ``UnicodeDecodeError``.
+        """
         if not slide_paths:
             raise ValueError("Cannot encode motion-slides MP4 without at least one rendered slide PNG.")
 
-        output_mp4.parent.mkdir(parents=True, exist_ok=True)
+        resolved_mp4 = output_mp4.resolve()
+        work_dir = resolved_mp4.parent
+        work_dir.mkdir(parents=True, exist_ok=True)
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
 
-        # Allocate exact per-slide display durations proportional to section weights
-        weights = section_weights[: len(slide_paths)]
+        weights = list(section_weights[: len(slide_paths)])
         while len(weights) < len(slide_paths):
             weights.append(5.0)
         weight_sum = sum(weights) or float(len(slide_paths))
         target_total = max(2.4, float(total_audio_seconds))
         durations = [max(0.8, round(target_total * (w / weight_sum), 3)) for w in weights]
 
-        # Build ffconcat manifest (UTF-8 without BOM; forward-slash paths; repeat final frame)
+        def _ffconcat_file_line(frame_path: Path) -> str:
+            resolved_frame = frame_path.resolve()
+            try:
+                rel_posix = resolved_frame.relative_to(work_dir).as_posix()
+                escaped = rel_posix.replace("'", r"'\''")
+            except ValueError:
+                escaped = resolved_frame.as_posix().replace("'", r"'\''")
+            return f"file '{escaped}'"
+
+        def _cli_arg(target: Path) -> str:
+            resolved_target = target.resolve()
+            try:
+                return str(resolved_target.relative_to(work_dir))
+            except ValueError:
+                return str(resolved_target)
+
         concat_lines = ["ffconcat version 1.0"]
         for frame_path, dur in zip(slide_paths, durations):
-            posix_path = frame_path.resolve().as_posix().replace("'", r"'\''")
-            concat_lines.append(f"file '{posix_path}'")
+            concat_lines.append(_ffconcat_file_line(frame_path))
             concat_lines.append(f"duration {dur:.3f}")
-        last_posix = slide_paths[-1].resolve().as_posix().replace("'", r"'\''")
-        concat_lines.append(f"file '{last_posix}'")
+        concat_lines.append(_ffconcat_file_line(slide_paths[-1]))
 
-        concat_file = output_mp4.parent / f"{output_mp4.stem}_concat.txt"
+        concat_file = work_dir / f"{resolved_mp4.stem}_concat.txt"
         concat_file.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
         cmd = [
@@ -502,11 +614,11 @@ class TieredVideoComposer:
             "-safe",
             "0",
             "-i",
-            str(concat_file.resolve()),
+            _cli_arg(concat_file),
             "-i",
-            str(audio_path.resolve()),
+            _cli_arg(audio_path),
             "-vf",
-            "fps=12,format=yuv420p",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=12,format=yuv420p",
             "-c:v",
             "libx264",
             "-preset",
@@ -522,17 +634,20 @@ class TieredVideoComposer:
             "-movflags",
             "+faststart",
             "-shortest",
-            str(output_mp4.resolve()),
+            _cli_arg(resolved_mp4),
         ]
 
         proc = subprocess.run(
             cmd,
+            cwd=str(work_dir),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
-        if proc.returncode != 0 or not output_mp4.exists() or output_mp4.stat().st_size == 0:
+        if proc.returncode != 0 or not resolved_mp4.exists() or resolved_mp4.stat().st_size == 0:
             stderr_tail = (proc.stderr or "")[-600:]
             raise RuntimeError(f"ffmpeg failed to encode MP4 (exit={proc.returncode}): {stderr_tail}")
 
@@ -544,7 +659,7 @@ class TieredVideoComposer:
         platform: PlatformId,
         output_dir: Path,
     ) -> MediaAsset:
-        """Render a 9:16 (720x1280) vertical cover PNG for YouTube Shorts / vertical video."""
+        """Render a 9:16 (720x1280) vertical cover PNG for YouTube Shorts / Bilibili vertical video."""
         w, h = 720, 1280
         accent = "#FF3B30" if platform == PlatformId.YOUTUBE else "#FB7299"
         img = Image.new("RGB", (w, h), "#10131C")
@@ -554,24 +669,63 @@ class TieredVideoComposer:
         draw.rectangle((0, 0, w, 12), fill=accent)
 
         font_badge = self.renderer.get_font(26, bold=True)
-        label = f"{platform.value.upper()} SHORTS"
+        label = "BILIBILI · 竖屏短视频" if platform == PlatformId.BILIBILI else f"{platform.value.upper()} SHORTS"
         bw = int(measure_text_width(draw, label, font_badge)) + 44
-        draw.rounded_rectangle((56, 120, 56 + bw, 174), radius=27, fill=accent)
-        draw.text((78, 131), label, fill="#FFFFFF", font=font_badge)
+        draw.rounded_rectangle((56, 110, 56 + bw, 164), radius=27, fill=accent)
+        draw.text((78, 121), label, fill="#FFFFFF", font=font_badge)
 
-        font_title = self.renderer.get_font(54, bold=True)
-        t_lines = wrap_mixed_text(draw, ir.title, font_title, max_width=w - 112, max_lines=5)
-        cy = 240
+        cover_user_asset, _ = self.renderer.resolve_user_images(ir)
+        hero_photo = self.renderer.load_and_frame_user_image(
+            cover_user_asset,
+            target_size=(w - 112, 460),
+            radius=24,
+            matte_hex="#1E2638",
+        )
+        used_photo = hero_photo is not None
+
+        title_size = 48 if used_photo else 54
+        font_title = self.renderer.get_font(title_size, bold=True)
+        t_lines = wrap_mixed_text(
+            draw,
+            ir.title,
+            font_title,
+            max_width=w - 112,
+            max_lines=4 if used_photo else 5,
+        )
+        cy = 216
         for tl in t_lines:
             draw.text((56, cy), tl, fill="#F8FAFC", font=font_title)
-            cy += 72
+            cy += int(title_size * 1.32)
 
-        font_sub = self.renderer.get_font(30, bold=False)
-        sub_lines = wrap_mixed_text(draw, ir.core_thesis or ir.title, font_sub, max_width=w - 112, max_lines=4)
-        cy += 36
+        font_sub = self.renderer.get_font(27 if used_photo else 30, bold=False)
+        sub_lines = wrap_mixed_text(
+            draw,
+            ir.core_thesis or ir.title,
+            font_sub,
+            max_width=w - 112,
+            max_lines=2 if used_photo else 4,
+        )
+        cy += 24
         for sl in sub_lines:
             draw.text((56, cy), sl, fill="#94A3B8", font=font_sub)
-            cy += 44
+            cy += 40
+
+        if used_photo and hero_photo is not None:
+            photo_top = max(cy + 28, 690)
+            photo_top = min(photo_top, h - 520)
+            img.paste(hero_photo, (56, photo_top), hero_photo)
+            draw.rounded_rectangle(
+                (56, photo_top, w - 56, photo_top + 460),
+                radius=24,
+                outline=accent,
+                width=3,
+            )
+            if cover_user_asset and cover_user_asset.caption:
+                self.renderer.draw_image_caption_pill(
+                    img,
+                    (56, photo_top, w - 56, photo_top + 460),
+                    cover_user_asset.caption,
+                )
 
         cover_file = output_dir / f"{platform.value}_shorts_cover.png"
         img.save(cover_file, format="PNG")
@@ -582,7 +736,12 @@ class TieredVideoComposer:
             width=w,
             height=h,
             caption=f"{platform.value} 9:16 Shorts Cover | {ir.title}",
-            metadata={"platform": platform.value, "aspect_ratio": "9:16"},
+            metadata={
+                "platform": platform.value,
+                "aspect_ratio": "9:16",
+                "source_image_used": used_photo,
+                "preview_data_url": encode_preview_data_url(img, max_bytes=ASSET_PREVIEW_MAX_BYTES),
+            },
         )
 
     def _call_live_omni_flash_video(
@@ -591,6 +750,7 @@ class TieredVideoComposer:
         output_mp4: Path,
         short_vertical: bool,
         api_key: str,
+        fallback_preview_url: str | None = None,
     ) -> MediaAsset:
         """Call ``gemini-omni-1.2-flash`` via official ``google.genai`` Interactions API."""
         from google import genai
@@ -634,6 +794,10 @@ class TieredVideoComposer:
         else:
             raise RuntimeError("Gemini Omni 1.2 Flash output_video contained neither data nor uri.")
 
+        meta: dict[str, Any] = {"engine": self.OMNI_VIDEO_MODEL, "aspect_ratio": aspect}
+        if fallback_preview_url:
+            meta["preview_data_url"] = fallback_preview_url
+
         return MediaAsset(
             kind="video",
             path=str(output_mp4),
@@ -642,5 +806,5 @@ class TieredVideoComposer:
             height=height,
             duration_seconds=10.0,
             caption=f"Gemini Omni 1.2 Flash Generative Video ({ir.title})",
-            metadata={"engine": self.OMNI_VIDEO_MODEL, "aspect_ratio": aspect},
+            metadata=meta,
         )
