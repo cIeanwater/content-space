@@ -17,7 +17,7 @@ def get_app_html() -> str:
     Supports ``CONTENT_SPACE_UI_HTML`` environment variable override (either an
     alternate file path on disk for live dev hot-reload, or raw HTML markup).
     """
-    override = os.environ.get("CONTENT_SPACE_UI_HTML", "").strip()
+    override = os.environ.get("CONTENT_SPACE_UI_HTML", "").lstrip("\ufeff").strip()
     if override:
         if override.startswith("<"):
             return override
