@@ -13,6 +13,7 @@ from content_space.platforms.connectors import (
     XConnector,
     YoutubeConnector,
     ZhihuConnector,
+    compute_x_weighted_length,
     create_platform_connector,
 )
 from content_space.platforms.mcp_bridge import (
@@ -42,6 +43,7 @@ __all__ = [
     "XiaoyuzhouConnector",
     "YoutubeConnector",
     "ZhihuConnector",
+    "compute_x_weighted_length",
     "create_platform_connector",
     "get_platform_spec",
 ]

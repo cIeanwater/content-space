@@ -22,8 +22,13 @@ from content_space.contracts import (
     PlatformId,
     PublishResult,
 )
+from content_space.platforms.connectors import _redact_values, _sanitize_metadata_dict
 
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SHELL_META_RE = re.compile(r"[|&;$`<>!\r\n\x00]")
+_RAW_ARG_SECRET_RE = re.compile(
+    r"(?i)\b[A-Z0-9_]*(?:API_KEY|ACCESS_TOKEN|BEARER_TOKEN|APP_SECRET|CLIENT_SECRET|PASSWORD)\s*="
+)
 
 
 class ExternalMCPBridgeConfig(BaseModel):
@@ -45,6 +50,34 @@ class ExternalMCPBridgeConfig(BaseModel):
     metrics_tool_name: str | None = None
     enabled: bool = True
 
+    @field_validator("command")
+    @classmethod
+    def _validate_command_safe(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("External MCP command cannot be empty.")
+        if _SHELL_META_RE.search(cleaned):
+            raise ValueError(
+                f"Invalid command '{cleaned}': shell metacharacters and control characters are prohibited."
+            )
+        if ".." in Path(cleaned).parts:
+            raise ValueError(
+                f"Invalid command '{cleaned}': relative parent traversal ('..') is prohibited."
+            )
+        return cleaned
+
+    @field_validator("args")
+    @classmethod
+    def _validate_args_no_raw_secrets_or_nul(cls, values: list[str]) -> list[str]:
+        for arg in values:
+            if "\x00" in arg:
+                raise ValueError("MCP argument cannot contain NUL bytes.")
+            if _RAW_ARG_SECRET_RE.search(arg):
+                raise ValueError(
+                    "Raw secret/token assignment detected in MCP args; pass secret variable names via env_keys instead."
+                )
+        return values
+
     @field_validator("env_keys")
     @classmethod
     def _validate_env_keys_are_names_only(cls, keys: list[str]) -> list[str]:
@@ -61,10 +94,15 @@ class ExternalMCPBridgeConfig(BaseModel):
 
 
 def _resolve_executable(command: str) -> str | None:
-    """Resolve executable path if present on disk or system PATH."""
+    """Resolve executable path safely: explicit paths check filesystem; bare names check system PATH."""
     candidate = Path(command)
-    if candidate.is_file():
-        return str(candidate)
+    if ".." in candidate.parts:
+        return None
+    has_dir_part = candidate.is_absolute() or len(candidate.parts) > 1
+    if has_dir_part:
+        if candidate.is_file():
+            return str(candidate.resolve())
+        return shutil.which(command)
     return shutil.which(command)
 
 
@@ -105,14 +143,16 @@ class ExternalMCPBridgeRegistry:
         self._bridges = loaded
 
     def _save(self) -> None:
-        """Persist current bridge definitions to ``external_mcp_bridges.json``."""
+        """Persist current bridge definitions atomically to ``external_mcp_bridges.json``."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
         ordered = [cfg.model_dump(mode="json") for cfg in self.list_bridges()]
         payload = {"bridges": ordered}
-        self.storage_path.write_text(
+        tmp_path = self.storage_path.with_suffix(".json.tmp")
+        tmp_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+        os.replace(tmp_path, self.storage_path)
 
     def register_bridge(self, cfg: ExternalMCPBridgeConfig) -> ExternalMCPBridgeConfig:
         """Register or update an external MCP server bridge for ``cfg.platform``."""
@@ -198,6 +238,9 @@ class ExternalMCPBridgeRegistry:
             )
 
         env_dict, missing_keys = self._build_process_env(cfg)
+        resolved_secrets: list[str | None] = [
+            env_dict[k] for k in cfg.env_keys if env_dict.get(k)
+        ]
         server_params = StdioServerParameters(
             command=resolved_exec,
             args=list(cfg.args),
@@ -214,7 +257,10 @@ class ExternalMCPBridgeRegistry:
             "thread_items": list(artifact.thread_items),
             "show_notes": artifact.show_notes,
             "tags": list(artifact.tags),
-            "assets": [asset.model_dump(mode="json") for asset in artifact.assets],
+            "assets": [
+                _sanitize_metadata_dict(asset.model_dump(mode="json"))
+                for asset in artifact.assets
+            ],
         }
 
         async def _invoke() -> PublishResult:
@@ -231,7 +277,10 @@ class ExternalMCPBridgeRegistry:
                         if isinstance(text_val, str) and text_val.strip():
                             text_chunks.append(text_val.strip())
                     combined_text = "\n".join(text_chunks)
-                    is_error = bool(getattr(call_result, "isError", False))
+                    is_error = bool(
+                        getattr(call_result, "is_error", False)
+                        or getattr(call_result, "isError", False)
+                    )
 
                     destination = cfg.server_name
                     status = "failed" if is_error else "published"
@@ -239,6 +288,13 @@ class ExternalMCPBridgeRegistry:
                         try:
                             parsed_json = json.loads(combined_text)
                             if isinstance(parsed_json, dict):
+                                if (
+                                    parsed_json.get("success") is False
+                                    or str(parsed_json.get("status", "")).lower() in ("failed", "error")
+                                    or bool(parsed_json.get("error"))
+                                ):
+                                    is_error = True
+                                    status = "failed"
                                 destination = str(
                                     parsed_json.get("url")
                                     or parsed_json.get("destination")
@@ -250,6 +306,9 @@ class ExternalMCPBridgeRegistry:
                         except json.JSONDecodeError:
                             pass
 
+                    safe_combined = _redact_values(combined_text, resolved_secrets)
+                    safe_destination = _redact_values(destination, resolved_secrets)
+
                     if is_error:
                         missing_hint = (
                             f" (unset env_keys: {', '.join(missing_keys)})" if missing_keys else ""
@@ -260,11 +319,11 @@ class ExternalMCPBridgeRegistry:
                             connector_mode=ConnectorMode.EXTERNAL_MCP,
                             success=False,
                             status="failed",
-                            destination=destination,
+                            destination=safe_destination,
                             message=(
                                 f"External MCP server '{cfg.server_name}' tool "
                                 f"'{cfg.publish_tool_name}' returned an error: "
-                                f"{combined_text or 'unspecified tool error'}{missing_hint}"
+                                f"{safe_combined or 'unspecified tool error'}{missing_hint}"
                             ),
                         )
 
@@ -274,16 +333,16 @@ class ExternalMCPBridgeRegistry:
                         connector_mode=ConnectorMode.EXTERNAL_MCP,
                         success=True,
                         status=status,
-                        destination=destination,
+                        destination=safe_destination,
                         message=(
                             f"Published via external MCP server '{cfg.server_name}' "
-                            f"({cfg.publish_tool_name}). {combined_text}".strip()
+                            f"({cfg.publish_tool_name}). {safe_combined}".strip()
                         ),
                     )
 
         try:
             return await asyncio.wait_for(_invoke(), timeout=self._call_timeout_seconds)
-        except Exception as exc:
+        except TimeoutError:
             missing_hint = f" (unset env_keys: {', '.join(missing_keys)})" if missing_keys else ""
             return PublishResult(
                 artifact_id=artifact.id,
@@ -293,8 +352,27 @@ class ExternalMCPBridgeRegistry:
                 status="failed",
                 destination=cfg.server_name,
                 message=(
+                    f"External MCP invocation timed out after {self._call_timeout_seconds}s "
+                    f"for '{cfg.server_name}' (tool '{cfg.publish_tool_name}'){missing_hint}"
+                ),
+                manual_next_steps=[
+                    f"Verify '{cfg.server_name}' MCP server startup command and tool '{cfg.publish_tool_name}'.",
+                    "Check required environment variable names configured in env_keys.",
+                ],
+            )
+        except Exception as exc:
+            missing_hint = f" (unset env_keys: {', '.join(missing_keys)})" if missing_keys else ""
+            safe_exc = _redact_values(f"{type(exc).__name__}: {exc}", resolved_secrets)
+            return PublishResult(
+                artifact_id=artifact.id,
+                platform=artifact.platform,
+                connector_mode=ConnectorMode.EXTERNAL_MCP,
+                success=False,
+                status="failed",
+                destination=cfg.server_name,
+                message=(
                     f"External MCP invocation failed for '{cfg.server_name}' "
-                    f"(tool '{cfg.publish_tool_name}'): {type(exc).__name__}: {exc}{missing_hint}"
+                    f"(tool '{cfg.publish_tool_name}'): {safe_exc}{missing_hint}"
                 ),
                 manual_next_steps=[
                     f"Verify '{cfg.server_name}' MCP server startup command and tool '{cfg.publish_tool_name}'.",
@@ -328,7 +406,10 @@ class ExternalMCPBridgeRegistry:
                         cfg.metrics_tool_name or "get_metrics",
                         arguments={"platform": cfg.platform.value},
                     )
-                    if getattr(call_result, "isError", False):
+                    if bool(
+                        getattr(call_result, "is_error", False)
+                        or getattr(call_result, "isError", False)
+                    ):
                         return None
                     for block in getattr(call_result, "content", []) or []:
                         text_val = getattr(block, "text", None)

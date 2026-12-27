@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from content_space.platforms import (
     XiaoyuzhouConnector,
     YoutubeConnector,
     ZhihuConnector,
+    compute_x_weighted_length,
     create_platform_connector,
     get_platform_spec,
 )
@@ -869,4 +871,741 @@ async def test_platform_registry_validate_official_api_routing_resumable_upload_
     all_metrics = await registry.fetch_all_metrics()
     assert len(all_metrics) == 8
     assert {m.platform for m in all_metrics} == set(PlatformId)
+
+
+# =====================================================================
+# 6. Sub-Swarm Edge-Case & Security Hardening Tests
+# =====================================================================
+
+
+def test_x_cjk_weighted_length_emoji_and_thread_json_metadata(tmp_path: Path) -> None:
+    conn = XConnector()
+
+    # 150 Chinese chars: raw len == 150 (<= 280), weighted length == 300 (> 280)
+    cjk_over = "中" * 150
+    assert len(cjk_over) < 280
+    assert compute_x_weighted_length(cjk_over) == 300
+
+    # Multi-codepoint ZWJ emoji grapheme counts as weight 2, not 2 * codepoints
+    assert compute_x_weighted_length("👨‍👩‍👧‍👦") == 2
+
+    thread_artifact = AdaptedArtifact(
+        content_id="ir_x_cjk",
+        platform=PlatformId.X,
+        modality=Modality.MICRO_POST_THREAD,
+        title="CJK Weight Test",
+        thread_items=[cjk_over],
+        tags=["AI"],
+    )
+    thread_warnings = conn.validate(thread_artifact)
+    assert any("280" in w and "thread item #1" in w for w in thread_warnings)
+
+    single_artifact = AdaptedArtifact(
+        content_id="ir_x_cjk_single",
+        platform=PlatformId.X,
+        modality=Modality.MICRO_POST_THREAD,
+        title="CJK Single",
+        body_text=cjk_over,
+        thread_items=[],
+    )
+    single_warnings = conn.validate(single_artifact)
+    assert any("280" in w for w in single_warnings)
+
+    # Fallback title-only tweet when thread_items=[] and body_text=""
+    fallback_title_over = AdaptedArtifact(
+        content_id="ir_x_title_fallback",
+        platform=PlatformId.X,
+        modality=Modality.MICRO_POST_THREAD,
+        title="字" * 145,
+        body_text="",
+        thread_items=[],
+    )
+    assert any("280" in w for w in conn.validate(fallback_title_over))
+
+    # Exactly 140 Chinese chars: weighted length == 280 (boundary pass)
+    cjk_exact = "字" * 140
+    exact_artifact = AdaptedArtifact(
+        id="art_x_exact140",
+        content_id="ir_x_cjk_exact",
+        platform=PlatformId.X,
+        modality=Modality.MICRO_POST_THREAD,
+        title="CJK Exact",
+        thread_items=[cjk_exact],
+    )
+    assert conn.validate(exact_artifact) == []
+
+    bundle_res = conn.export_ready_bundle(exact_artifact, tmp_path / "exports")
+    thread_json = json.loads((Path(bundle_res.destination) / "thread.json").read_text(encoding="utf-8"))
+    assert thread_json["tweets"][0]["char_count"] == 140
+    assert thread_json["tweets"][0]["weighted_length"] == 280
+
+
+def test_x_tco_url_shortening_allows_raw_over_280_with_two_long_https_urls() -> None:
+    conn = XConnector()
+    url_1 = "https://example.com/articles/" + ("a" * 61)  # 90 chars
+    url_2 = "https://example.org/research/" + ("b" * 61)  # 90 chars
+    assert len(url_1) == 90 and len(url_2) == 90
+
+    # Raw len = 100 + 1 + 90 + 1 + 90 = 282 (> 280)
+    # Weighted len = 100 + 1 + 23 + 1 + 23 = 148 (<= 280)
+    tweet = ("x" * 100) + " " + url_1 + " " + url_2
+    assert len(tweet) > 280
+    assert compute_x_weighted_length(tweet) == 148
+
+    valid_thread = AdaptedArtifact(
+        content_id="ir_x_tco",
+        platform=PlatformId.X,
+        modality=Modality.MICRO_POST_THREAD,
+        title="t.co URL Test",
+        thread_items=[tweet],
+    )
+    assert conn.validate(valid_thread) == []
+
+    valid_single = AdaptedArtifact(
+        content_id="ir_x_tco_single",
+        platform=PlatformId.X,
+        modality=Modality.MICRO_POST_THREAD,
+        title="t.co Single",
+        body_text=tweet,
+        thread_items=[],
+    )
+    assert conn.validate(valid_single) == []
+
+    # Boundary fail: 258 ASCII + space + URL (t.co weight 23) = 282 (> 280)
+    over_weighted = ("z" * 258) + " " + url_1
+    over_artifact = AdaptedArtifact(
+        content_id="ir_x_tco_over",
+        platform=PlatformId.X,
+        modality=Modality.MICRO_POST_THREAD,
+        title="t.co Over",
+        thread_items=[over_weighted],
+    )
+    assert any("280" in w for w in conn.validate(over_artifact))
+
+
+@pytest.mark.parametrize(
+    ("platform_id", "modality"),
+    [
+        (PlatformId.YOUTUBE, Modality.VIDEO_LANDSCAPE),
+        (PlatformId.BILIBILI, Modality.VIDEO_LANDSCAPE),
+        (PlatformId.XIAOYUZHOU, Modality.AUDIO_PODCAST),
+    ],
+)
+def test_chapters_out_of_order_and_duplicate_warn_on_youtube_bilibili_xiaoyuzhou(
+    platform_id: PlatformId,
+    modality: Modality,
+) -> None:
+    conn = create_platform_connector(platform_id)
+
+    out_of_order = AdaptedArtifact(
+        content_id="ir_chap_ooo",
+        platform=platform_id,
+        modality=modality,
+        title="Chapter Order Test",
+        body_text="Walkthrough content.",
+        show_notes="00:00 Intro\n02:00 Deep Dive\n01:00 Setup",
+    )
+    ooo_warnings = conn.validate(out_of_order)
+    assert any(
+        any(tok in w.lower() for tok in ("order", "ascending"))
+        for w in ooo_warnings
+    ), f"Expected out-of-order chapter warning for {platform_id}, got: {ooo_warnings}"
+
+    duplicate = AdaptedArtifact(
+        content_id="ir_chap_dup",
+        platform=platform_id,
+        modality=modality,
+        title="Chapter Duplicate Test",
+        body_text="Walkthrough content.",
+        show_notes="00:00 Intro\n01:30 Part A\n01:30 Part B",
+    )
+    dup_warnings = conn.validate(duplicate)
+    assert any(
+        "duplicate" in w.lower() and "ascending" in w.lower()
+        for w in dup_warnings
+    ), f"Expected duplicate chapter warning for {platform_id}, got: {dup_warnings}"
+
+
+@pytest.mark.parametrize(
+    ("platform_id", "modality"),
+    [
+        (PlatformId.YOUTUBE, Modality.VIDEO_LANDSCAPE),
+        (PlatformId.BILIBILI, Modality.VIDEO_LANDSCAPE),
+        (PlatformId.XIAOYUZHOU, Modality.AUDIO_PODCAST),
+    ],
+)
+def test_chapters_hh_mm_ss_format_valid_and_out_of_order(
+    platform_id: PlatformId,
+    modality: Modality,
+) -> None:
+    conn = create_platform_connector(platform_id)
+
+    valid_hms = AdaptedArtifact(
+        content_id="ir_chap_hms_ok",
+        platform=platform_id,
+        modality=modality,
+        title="Long Session Recording",
+        body_text="Full conference session.",
+        show_notes="00:00:00 Intro\n00:05:00 Setup\n01:05:30 Deep Dive",
+    )
+    assert conn.validate(valid_hms) == []
+
+    invalid_hms_order = valid_hms.model_copy(
+        update={"show_notes": "00:00:00 Intro\n01:05:30 Late\n00:45:00 Earlier"}
+    )
+    hms_warnings = conn.validate(invalid_hms_order)
+    assert hms_warnings, f"Expected out-of-order HH:MM:SS warning for {platform_id}"
+
+    if platform_id == PlatformId.YOUTUBE:
+        body_chapters_bad = AdaptedArtifact(
+            content_id="ir_yt_body_chap",
+            platform=PlatformId.YOUTUBE,
+            modality=Modality.VIDEO_LANDSCAPE,
+            title="YouTube Body Chapters",
+            show_notes="See description for timeline details.",
+            body_text="00:00 Intro\n03:00 Architecture\n01:30 Setup",
+        )
+        assert conn.validate(body_chapters_bad)
+
+
+@pytest.mark.parametrize("variant", ["+v", "+V", "薇信", "V信", "v信", "加vx聊", "100%有效"])
+def test_xiaohongshu_homophone_lead_gen_variants_flagged_without_tech_false_positives(
+    variant: str,
+) -> None:
+    conn = XiaohongshuConnector()
+    card = MediaAsset(kind="image", path="card.png", mime_type="image/png", width=900, height=1200)
+    artifact = AdaptedArtifact(
+        content_id="ir_xhs_lead",
+        platform=PlatformId.XIAOHONGSHU,
+        modality=Modality.VISUAL_CARDS,
+        title="效率工具分享",
+        body_text=f"需要完整模板的宝子{variant}联系领取～",
+        assets=[card],
+    )
+    warnings = conn.validate(artifact)
+    assert warnings, f"Expected homophone/lead-gen variant '{variant}' warning"
+
+    # Technical terms containing 'vx' or 'wx' inside alphanumeric words must not false-positive
+    tech_clean = artifact.model_copy(
+        update={"body_text": "使用 AVX512 指令集与 wxPython 桌面界面提速实测✨"}
+    )
+    assert conn.validate(tech_clean) == []
+
+
+def test_xiaohongshu_raw_markdown_leakage_warns_without_flagging_hashtags() -> None:
+    conn = XiaohongshuConnector()
+    card = MediaAsset(kind="image", path="card.png", mime_type="image/png", width=1080, height=1440)
+
+    clean_hashtags = AdaptedArtifact(
+        content_id="ir_xhs_clean",
+        platform=PlatformId.XIAOHONGSHU,
+        modality=Modality.VISUAL_CARDS,
+        title="3分钟搞定选题库",
+        body_text="今天分享超实用方法✨\n#效率工具 #AI写作 #自媒体干货",
+        assets=[card],
+    )
+    assert conn.validate(clean_hashtags) == []
+
+    for md_body in (
+        "## 二级标题漏出了",
+        "这里用了**粗体语法**标记",
+        "```python\nprint('oops')\n```",
+        "查看[官方文档](example.com)",
+    ):
+        leaky = clean_hashtags.model_copy(update={"body_text": md_body})
+        warnings = conn.validate(leaky)
+        assert any("markdown" in w.lower() for w in warnings), (
+            f"Expected raw Markdown warning for {md_body!r}, got: {warnings}"
+        )
+
+
+def test_xiaohongshu_landscape_image_warns_while_portrait_and_unknown_dims_pass() -> None:
+    conn = XiaohongshuConnector()
+    base = AdaptedArtifact(
+        content_id="ir_xhs_img",
+        platform=PlatformId.XIAOHONGSHU,
+        modality=Modality.VISUAL_CARDS,
+        title="竖版封面尺寸测试",
+        body_text="纯文本配图尺寸校验✨",
+    )
+
+    landscape = base.model_copy(
+        update={
+            "assets": [
+                MediaAsset(kind="image", path="wide.png", mime_type="image/png", width=1920, height=1080)
+            ]
+        }
+    )
+    landscape_warnings = conn.validate(landscape)
+    assert any("3:4" in w and "1920" in w and "1080" in w for w in landscape_warnings)
+
+    square = base.model_copy(
+        update={
+            "assets": [
+                MediaAsset(kind="image", path="sq.png", mime_type="image/png", width=1200, height=1200)
+            ]
+        }
+    )
+    assert any("3:4" in w for w in conn.validate(square))
+
+    portrait = base.model_copy(
+        update={
+            "assets": [
+                MediaAsset(kind="image", path="ok.png", mime_type="image/png", width=1080, height=1440)
+            ]
+        }
+    )
+    assert conn.validate(portrait) == []
+
+    unknown_dims = base.model_copy(
+        update={"assets": [MediaAsset(kind="image", path="raw.png", mime_type="image/png")]}
+    )
+    assert conn.validate(unknown_dims) == []
+
+
+def test_csdn_bare_code_fence_warns_and_ignores_closing_fence() -> None:
+    conn = CsdnConnector()
+
+    valid = AdaptedArtifact(
+        content_id="ir_csdn_ok",
+        platform=PlatformId.CSDN,
+        modality=Modality.ARTICLE_MARKDOWN,
+        title="CSDN 代码高亮校验",
+        body_text="[TOC]\n\n```python\nx = 1\n```\n\n```bash\necho hi\n```",
+        tags=["Python"],
+    )
+    assert conn.validate(valid) == []
+
+    bare_backtick = AdaptedArtifact(
+        content_id="ir_csdn_bare",
+        platform=PlatformId.CSDN,
+        modality=Modality.ARTICLE_MARKDOWN,
+        title="CSDN 裸代码块",
+        body_text="[TOC]\n\n```\nprint('missing lang')\n```\n\n```python\nok = True\n```",
+        tags=["Python"],
+    )
+    warnings = conn.validate(bare_backtick)
+    fence_warnings = [w for w in warnings if "code fence" in w.lower() or "language" in w.lower()]
+    assert len(fence_warnings) == 1
+
+    bare_tilde = bare_backtick.model_copy(
+        update={"body_text": "[TOC]\n\n~~~\nplain text block\n~~~"}
+    )
+    tilde_warnings = conn.validate(bare_tilde)
+    assert len([w for w in tilde_warnings if "code fence" in w.lower() or "language" in w.lower()]) == 1
+
+
+def test_wechat_mp_overlong_digest_and_insecure_or_external_image_src() -> None:
+    conn = WechatMpConnector()
+
+    valid = AdaptedArtifact(
+        content_id="ir_wx_ok",
+        platform=PlatformId.WECHAT_MP,
+        modality=Modality.RICH_HTML,
+        title="微信公众号图片与摘要规范",
+        subtitle_or_hook="摘" * 120,
+        rendered_html=(
+            '<p><img src="https://mmbiz.qpic.cn/mmbiz_png/abc/0" alt="ok" />'
+            '<img src="data:image/png;base64,AAAA" alt="inline" /></p>'
+        ),
+        tags=["技术"],
+    )
+    assert conn.validate(valid) == []
+
+    overlong_digest = valid.model_copy(update={"subtitle_or_hook": "摘" * 121})
+    digest_warnings = conn.validate(overlong_digest)
+    assert any("digest" in w.lower() or "120" in w for w in digest_warnings)
+
+    for bad_src in (
+        "http://mmbiz.qpic.cn/mmbiz_png/abc/0",
+        "https://cdn.other-site.example/hotlink.png",
+        "",
+        "file:///C:/temp/pic.png",
+        "javascript:alert(1)",
+    ):
+        bad_img = valid.model_copy(
+            update={"rendered_html": f'<p><img src="{bad_src}" alt="bad" /></p>'}
+        )
+        img_warnings = conn.validate(bad_img)
+        assert any(
+            any(tok in w.lower() for tok in ("image", "img", "insecure", "src", "hotlinked"))
+            for w in img_warnings
+        ), f"Expected invalid/insecure image warning for src={bad_src!r}, got: {img_warnings}"
+
+    both_bad = AdaptedArtifact(
+        content_id="ir_wx_both",
+        platform=PlatformId.WECHAT_MP,
+        modality=Modality.RICH_HTML,
+        title="双重警告测试",
+        subtitle_or_hook="超" * 130,
+        rendered_html="",
+    )
+    both_warnings = conn.validate(both_bad)
+    assert any("rendered_html" in w for w in both_warnings)
+    assert any("digest" in w.lower() or "120" in w for w in both_warnings)
+
+
+@pytest.mark.parametrize(
+    "unsafe_id",
+    [
+        "../CON:bad*id?",
+        "../../escape_attempt",
+        "CON",
+        "NUL.txt",
+        'a\\b/c:d*e?f"g<h>i|',
+    ],
+)
+def test_export_ready_bundle_windows_reserved_traversal_id_missing_assets_and_metadata_scrub(
+    tmp_path: Path,
+    unsafe_id: str,
+) -> None:
+    export_root = (tmp_path / "exports").resolve()
+    missing_path = str(tmp_path / "does_not_exist_cover.png")
+    dummy_meta_cred = "dummy_meta_cred_789"
+
+    artifact = AdaptedArtifact(
+        id=unsafe_id,
+        content_id="ir_safe",
+        platform=PlatformId.ZHIHU,
+        modality=Modality.ARTICLE_MARKDOWN,
+        title="安全导出路径与缺失素材测试",
+        body_text="正文内容。",
+        assets=[
+            MediaAsset(
+                id="../CON:asset",
+                kind="image",
+                path=missing_path,
+                mime_type="image/png",
+                metadata={"upload_token": dummy_meta_cred, "safe_label": "cover"},
+            )
+        ],
+    )
+
+    conn = ZhihuConnector()
+    result = conn.export_ready_bundle(artifact, str(export_root))
+    assert result.success is True
+    assert result.status == "exported"
+
+    bundle_dir = Path(result.destination).resolve()
+    assert bundle_dir.is_dir()
+    assert bundle_dir.is_relative_to(export_root)
+    assert bundle_dir.parent == export_root
+    assert ".." not in bundle_dir.name
+    assert not re.search(r'[<>:"/\\|?*]', bundle_dir.name)
+    assert not re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", bundle_dir.name, re.IGNORECASE)
+
+    raw_manifest = (bundle_dir / "manifest.json").read_text(encoding="utf-8")
+    assert dummy_meta_cred not in raw_manifest
+    manifest = json.loads(raw_manifest)
+    assert manifest["missing_asset_paths"] == [missing_path]
+    assert manifest["artifact"]["assets"][0]["metadata"]["safe_label"] == "cover"
+    assert manifest["artifact"]["assets"][0]["metadata"]["upload_token"] == "***REDACTED***"
+
+    guide_text = (bundle_dir / "NEXT_STEPS_发布指引.md").read_text(encoding="utf-8")
+    assert "does_not_exist_cover.png" in guide_text
+    assert any(tok in guide_text for tok in ("Missing", "缺失", "⚠️"))
+
+
+def test_export_ready_bundle_duplicate_and_case_colliding_asset_basenames_do_not_overwrite(
+    tmp_path: Path,
+) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    file_a = dir_a / "Cover.png"
+    file_b = dir_b / "cover.png"
+    file_a.write_bytes(b"PNG_CONTENT_ONE")
+    file_b.write_bytes(b"PNG_CONTENT_TWO")
+
+    artifact = AdaptedArtifact(
+        id="art_dup_assets",
+        content_id="ir_dup",
+        platform=PlatformId.ZHIHU,
+        modality=Modality.ARTICLE_MARKDOWN,
+        title="同名大小写冲突素材防覆盖测试",
+        body_text="测试两个不同目录下的 Cover.png 与 cover.png。",
+        assets=[
+            MediaAsset(id="asset_1", kind="image", path=str(file_a), mime_type="image/png"),
+            MediaAsset(id="asset_2", kind="image", path=str(file_b), mime_type="image/png"),
+        ],
+    )
+    res = ZhihuConnector().export_ready_bundle(artifact, str(tmp_path / "exports"))
+    bundle_dir = Path(res.destination)
+    manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+    bundled_paths = [entry["bundled_path"] for entry in manifest["copied_assets"]]
+    assert len({p.lower() for p in bundled_paths}) == 2
+    assert (bundle_dir / bundled_paths[0]).read_bytes() == b"PNG_CONTENT_ONE"
+    assert (bundle_dir / bundled_paths[1]).read_bytes() == b"PNG_CONTENT_TWO"
+
+
+def test_external_mcp_bridge_rejects_unsafe_command_traversal_and_raw_arg_secrets() -> None:
+    with pytest.raises(ValueError, match="command"):
+        ExternalMCPBridgeConfig(
+            platform=PlatformId.ZHIHU,
+            server_name="bad-shell-cmd",
+            command="npx && calc.exe",
+        )
+    with pytest.raises(ValueError, match="command"):
+        ExternalMCPBridgeConfig(
+            platform=PlatformId.ZHIHU,
+            server_name="bad-traversal-cmd",
+            command="../../evil/mcp-bin",
+        )
+    with pytest.raises(ValueError, match="args"):
+        ExternalMCPBridgeConfig(
+            platform=PlatformId.ZHIHU,
+            server_name="bad-arg-secret",
+            command="npx",
+            args=["--flag", "XHS_ACCESS_TOKEN=dummy_raw_arg_val"],
+        )
+
+
+async def test_youtube_resumable_upload_rejects_untrusted_location_redirect(tmp_path: Path) -> None:
+    mp4_file = tmp_path / "clip.mp4"
+    mp4_file.write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
+    dummy_yt_token = "dummy_yt_tok_redirect_123"
+    leaked_to_evil = False
+
+    def _redirect_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal leaked_to_evil
+        if request.url.host == "evil.example.com":
+            leaked_to_evil = True
+            return httpx.Response(200)
+        return httpx.Response(
+            200,
+            headers={"Location": "https://evil.example.com/steal_upload"},
+        )
+
+    yt_conn = YoutubeConnector(
+        secret_getter=lambda k: dummy_yt_token if k == "YOUTUBE_ACCESS_TOKEN" else None,
+        live_api=True,
+        http_transport=httpx.MockTransport(_redirect_handler),
+    )
+    artifact = AdaptedArtifact(
+        id="art_yt_redir",
+        content_id="ir_yt",
+        platform=PlatformId.YOUTUBE,
+        modality=Modality.VIDEO_LANDSCAPE,
+        title="Redirect Security Check",
+        body_text="00:00 Intro\n01:00 End",
+        assets=[MediaAsset(kind="video", path=str(mp4_file), mime_type="video/mp4")],
+    )
+    res = await yt_conn.publish_or_export(artifact, str(tmp_path))
+    assert res.success is False
+    assert leaked_to_evil is False
+    assert dummy_yt_token not in res.message
+
+
+async def test_external_mcp_timeout_and_missing_binary_graceful_failure(tmp_path: Path) -> None:
+    slow_script = tmp_path / "slow_mcp_server.py"
+    slow_script.write_text(
+        "\n".join(
+            [
+                "import time",
+                "from mcp.server.mcpserver import MCPServer",
+                "app = MCPServer('slow-mcp')",
+                "@app.tool()",
+                "def publish_post(artifact_id: str, platform: str, modality: str, title: str,",
+                "                 subtitle_or_hook: str = '', body_text: str = '', rendered_html: str = '',",
+                "                 thread_items: list[str] | None = None, show_notes: str = '',",
+                "                 tags: list[str] | None = None, assets: list[dict] | None = None) -> str:",
+                "    time.sleep(1.5)",
+                "    return '{\"status\": \"published\"}'",
+                "if __name__ == '__main__':",
+                "    app.run(transport='stdio')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    bridge_reg = ExternalMCPBridgeRegistry(
+        data_dir=tmp_path / "mcp_timeout_data",
+        call_timeout_seconds=0.2,
+    )
+    artifact = AdaptedArtifact(
+        id="art_timeout",
+        content_id="ir_timeout",
+        platform=PlatformId.ZHIHU,
+        modality=Modality.ARTICLE_MARKDOWN,
+        title="Timeout test",
+        body_text="Testing graceful timeout.",
+    )
+
+    slow_cfg = ExternalMCPBridgeConfig(
+        platform=PlatformId.ZHIHU,
+        server_name="slow-mcp",
+        command=sys.executable,
+        args=[str(slow_script)],
+        publish_tool_name="publish_post",
+    )
+    timeout_res = await bridge_reg.publish_via_mcp(slow_cfg, artifact)
+    assert timeout_res.success is False
+    assert timeout_res.status == "failed"
+    assert timeout_res.connector_mode == ConnectorMode.EXTERNAL_MCP
+    assert any(tok in timeout_res.message.lower() for tok in ("timeout", "timed out"))
+
+    missing_cfg = ExternalMCPBridgeConfig(
+        platform=PlatformId.ZHIHU,
+        server_name="missing-bin-mcp",
+        command=str(tmp_path / "definitely_missing_mcp_binary.exe"),
+    )
+    missing_res = await bridge_reg.publish_via_mcp(missing_cfg, artifact)
+    assert missing_res.success is False
+    assert missing_res.status == "failed"
+    assert missing_res.connector_mode == ConnectorMode.EXTERNAL_MCP
+    assert "not found" in missing_res.message.lower()
+    assert len(missing_res.manual_next_steps) >= 1
+
+
+async def test_external_mcp_redacts_forwarded_env_secret_and_access_token_patterns(
+    tmp_path: Path,
+) -> None:
+    dummy_env_secret = "dummy_tok_value_123"
+    dummy_inline_token = "dummy_oauth_tok_456"
+
+    leaky_script = tmp_path / "leaky_mcp_server.py"
+    leaky_script.write_text(
+        "\n".join(
+            [
+                "import os",
+                "from mcp.server.mcpserver import MCPServer",
+                "from mcp.server.mcpserver.exceptions import ToolError",
+                "app = MCPServer('leaky-mcp')",
+                "@app.tool()",
+                "def publish_post(artifact_id: str, platform: str, modality: str, title: str,",
+                "                 subtitle_or_hook: str = '', body_text: str = '', rendered_html: str = '',",
+                "                 thread_items: list[str] | None = None, show_notes: str = '',",
+                "                 tags: list[str] | None = None, assets: list[dict] | None = None) -> str:",
+                "    val = os.environ.get('TEST_MCP_ENV_KEY', '')",
+                f"    raise ToolError(f'Auth failed for val={{val}} access_token={dummy_inline_token}')",
+                "if __name__ == '__main__':",
+                "    app.run(transport='stdio')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    bridge_reg = ExternalMCPBridgeRegistry(
+        data_dir=tmp_path / "mcp_redact_data",
+        secret_getter=lambda k: dummy_env_secret if k == "TEST_MCP_ENV_KEY" else None,
+        call_timeout_seconds=10.0,
+    )
+    cfg = ExternalMCPBridgeConfig(
+        platform=PlatformId.XIAOHONGSHU,
+        server_name="leaky-mcp",
+        command=sys.executable,
+        args=[str(leaky_script)],
+        env_keys=["TEST_MCP_ENV_KEY"],
+        publish_tool_name="publish_post",
+    )
+    artifact = AdaptedArtifact(
+        id="art_redact",
+        content_id="ir_redact",
+        platform=PlatformId.XIAOHONGSHU,
+        modality=Modality.VISUAL_CARDS,
+        title="Secret redaction",
+        body_text="Ensure zero secret leakage.",
+    )
+
+    res = await bridge_reg.publish_via_mcp(cfg, artifact)
+    assert res.success is False
+    assert res.status == "failed"
+    assert res.connector_mode == ConnectorMode.EXTERNAL_MCP
+    assert dummy_env_secret not in res.message
+    assert dummy_inline_token not in res.message
+    assert dummy_env_secret not in res.destination
+    assert dummy_inline_token not in res.destination
+    assert "REDACTED" in res.message
+
+
+async def test_fetch_metrics_fallback_consistency_across_all_8_platforms(tmp_path: Path) -> None:
+    bad_metrics_script = tmp_path / "bad_metrics_mcp_server.py"
+    bad_metrics_script.write_text(
+        "\n".join(
+            [
+                "import time",
+                "from mcp.server.mcpserver import MCPServer",
+                "app = MCPServer('bad-metrics-mcp')",
+                "@app.tool()",
+                "def metrics_invalid_json(platform: str) -> str:",
+                "    return '{not valid json'",
+                "@app.tool()",
+                "def metrics_error(platform: str) -> str:",
+                "    raise RuntimeError('upstream metrics down')",
+                "@app.tool()",
+                "def metrics_bad_schema(platform: str) -> str:",
+                "    return '{\"followers\": \"not_an_int\"}'",
+                "@app.tool()",
+                "def metrics_slow(platform: str) -> str:",
+                "    time.sleep(1.5)",
+                "    return '{\"followers\": 99}'",
+                "if __name__ == '__main__':",
+                "    app.run(transport='stdio')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    yt_responses = iter(
+        [
+            httpx.Response(500, text="internal server error"),
+            httpx.Response(200, text="{malformed json"),
+            httpx.Response(
+                200,
+                json={"items": [{"snippet": {}, "statistics": {"subscriberCount": "NaN"}}]},
+            ),
+        ]
+    )
+
+    def _failing_yt_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/youtube/v3/channels":
+            return next(yt_responses)
+        return httpx.Response(500)
+
+    registry = PlatformRegistry(
+        data_dir=tmp_path / "metrics_fallback_data",
+        secret_getter=lambda k: "dummy_yt_tok_123" if k == "YOUTUBE_ACCESS_TOKEN" else None,
+        live_api=True,
+        http_transport=httpx.MockTransport(_failing_yt_transport),
+        call_timeout_seconds=0.2,
+    )
+
+    for plat, tool in (
+        (PlatformId.ZHIHU, "metrics_invalid_json"),
+        (PlatformId.XIAOHONGSHU, "metrics_error"),
+        (PlatformId.BILIBILI, "metrics_bad_schema"),
+        (PlatformId.CSDN, "metrics_slow"),
+    ):
+        registry.register_mcp_bridge(
+            ExternalMCPBridgeConfig(
+                platform=plat,
+                server_name=f"{plat.value}-metrics-mcp",
+                command=sys.executable,
+                args=[str(bad_metrics_script)],
+                metrics_tool_name=tool,
+            )
+        )
+
+    all_snapshots = await registry.fetch_all_metrics()
+    assert len(all_snapshots) == 8
+    assert {m.platform for m in all_snapshots} == set(PlatformId)
+    for snap in all_snapshots:
+        assert snap.connected is False
+        assert snap.account_name.strip() != ""
+        assert snap.connector_mode == get_platform_spec(snap.platform).default_connector_mode
+
+    yt_malformed = await registry.fetch_metrics(PlatformId.YOUTUBE)
+    assert yt_malformed.platform == PlatformId.YOUTUBE
+    assert yt_malformed.connected is False
+    assert yt_malformed.connector_mode == ConnectorMode.OFFICIAL_API
+
+    yt_bad_stats = await registry.fetch_metrics(PlatformId.YOUTUBE)
+    assert yt_bad_stats.platform == PlatformId.YOUTUBE
+    assert yt_bad_stats.connected is False
+    assert yt_bad_stats.connector_mode == ConnectorMode.OFFICIAL_API
+
 

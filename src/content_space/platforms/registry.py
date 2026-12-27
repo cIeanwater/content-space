@@ -35,6 +35,7 @@ class PlatformRegistry:
         secret_getter: Callable[[str], str | None] | None = None,
         live_api: bool = False,
         http_transport: httpx.AsyncBaseTransport | None = None,
+        call_timeout_seconds: float = 30.0,
     ) -> None:
         self.data_dir = Path(data_dir)
         self._secret_getter = secret_getter
@@ -43,6 +44,7 @@ class PlatformRegistry:
         self.mcp_bridges = ExternalMCPBridgeRegistry(
             data_dir=self.data_dir,
             secret_getter=secret_getter,
+            call_timeout_seconds=call_timeout_seconds,
         )
         self._connectors: dict[PlatformId, BasePlatformConnector] = {
             platform_id: create_platform_connector(
@@ -80,11 +82,15 @@ class PlatformRegistry:
         return [self.get_spec(platform_id) for platform_id in PlatformId]
 
     def get_connector(self, platform: PlatformId | str) -> BasePlatformConnector:
-        """Return the built-in connector instance for ``platform`` with merged spec."""
+        """Return a built-in connector instance for ``platform`` isolated with its merged spec."""
         platform_id = platform if isinstance(platform, PlatformId) else PlatformId(platform)
-        connector = self._connectors[platform_id]
-        connector.spec = self.get_spec(platform_id)
-        return connector
+        return create_platform_connector(
+            platform=platform_id,
+            secret_getter=self._secret_getter,
+            live_api=self.live_api,
+            http_transport=self._http_transport,
+            spec=self.get_spec(platform_id),
+        )
 
     def register_mcp_bridge(self, cfg: ExternalMCPBridgeConfig) -> ExternalMCPBridgeConfig:
         """Register an external MCP bridge and persist it to ``external_mcp_bridges.json``."""

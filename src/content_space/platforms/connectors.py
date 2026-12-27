@@ -7,10 +7,11 @@ import json
 import os
 import re
 import shutil
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, quote_plus, urlparse
 
 import httpx
 
@@ -27,24 +28,153 @@ from content_space.contracts import (
 )
 from content_space.platforms.specs import PLATFORM_STUDIO_URLS, get_platform_spec
 
-_ANCHOR_HREF_RE = re.compile(r"""<a\s+[^>]*href=["']\s*(https?://[^"'\s>]+)""", re.IGNORECASE)
+_ANCHOR_HREF_RE = re.compile(
+    r"""<a\b[^>]*\bhref=["']\s*((?:https?:)?//[^"'\s>]+|www\.[^"'\s>]+)""",
+    re.IGNORECASE,
+)
+_IMG_TAG_RE = re.compile(r"""<img\b[^>]*>""", re.IGNORECASE)
+_IMG_SRC_ATTR_RE = re.compile(r"""<img\b[^>]*\bsrc=["']([^"']*)["']""", re.IGNORECASE)
+_WECHAT_FORBIDDEN_HTML_TAG_RE = re.compile(r"""<(?:script|iframe)\b""", re.IGNORECASE)
 _MD_LINK_RE = re.compile(r"""\[[^\]]*\]\(\s*(https?://[^)\s]+)\s*\)""", re.IGNORECASE)
 _RAW_URL_RE = re.compile(r"""(?:https?://|www\.)[^\s<>"')\]}]+""", re.IGNORECASE)
-_TIMESTAMP_RE = re.compile(r"\b(\d{1,2}:\d{2})\b")
+_TIMESTAMP_RE = re.compile(r"(?<![:\d])(\d{1,2}:\d{2}(?::\d{2})?)(?![:\d])")
+_LINE_CHAPTER_TIMESTAMP_RE = re.compile(
+    r"(?m)^\s*(?:[-*•]\s*)?(\d{1,2}:\d{2}(?::\d{2})?)(?![:\d])"
+)
 _FOOTNOTE_HEADING_RE = re.compile(
-    r"(?:脚注|参考资料|参考链接|引用链接|延伸阅读|references|footnotes|data-footnotes)",
-    re.IGNORECASE,
+    r"(?:data-footnotes\b"
+    r"|<h[1-6][^>]*>\s*(?:脚注|参考资料|参考链接|引用链接|延伸阅读|references|footnotes)\s*</h[1-6]>"
+    r"|^\s*(?:#{1,6}\s*)?(?:脚注|参考资料|参考链接|引用链接|延伸阅读|references|footnotes)\s*[:：]?\s*$)",
+    re.IGNORECASE | re.MULTILINE,
 )
 _FOOTNOTE_LINE_RE = re.compile(r"^\s*(?:<[^>]+>\s*)*\[\d+\]")
 
+_X_URL_RE = re.compile(r"https?://[^\s<>\"')\]}]+", re.IGNORECASE)
+_X_URL_WEIGHT = 23
+_EMOJI_GRAPHEME_RE = re.compile(
+    r"(?:"
+    r"[0-9#*]\uFE0F?\u20E3"
+    r"|[\U0001F1E6-\U0001F1FF]{2}"
+    r"|(?:[\u2600-\u27BF\U0001F300-\U0001FAFF]"
+    r"|[\u00A9\u00AE\u203C\u2049\u2122\u2139\u2194-\u21AA\u231A-\u23FA\u24C2\u25AA-\u25FE\u2934-\u2935\u2B05-\u2B55]\uFE0F)"
+    r"(?:[\U0001F3FB-\U0001F3FF]|\uFE0F)*"
+    r"(?:\u200D(?:[\u2600-\u27BF\U0001F300-\U0001FAFF])(?:[\U0001F3FB-\U0001F3FF]|\uFE0F)*)*"
+    r")"
+)
+
+_XHS_LEADGEN_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?:vx|wx)(?![A-Za-z0-9])", re.IGNORECASE)
+_XHS_RAW_MD_RE = re.compile(
+    r"(?m)^\s*#{1,6}\s+\S|```|~~~|!?\[[^\]]+\]\([^)\n]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~"
+)
+_MD_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+
+_GENERIC_QUERY_SECRET_RE = re.compile(
+    r"(?i)\b(access_token|refresh_token|client_secret|app_secret|secret|appid|api_key|apikey|password|passwd|token)"
+    r"(\s*[=:]\s*)([^\s&\"'`,;<>]+)"
+)
+_GENERIC_JSON_SECRET_RE = re.compile(
+    r'(?i)"(access_token|refresh_token|client_secret|app_secret|secret|api_key|apikey|password|token|authorization)"'
+    r'\s*:\s*"[^"]*"'
+)
+_BEARER_HEADER_RE = re.compile(
+    r"(?i)\b(Authorization\s*:\s*(?:Bearer|Basic)|Bearer)\s+[A-Za-z0-9._~+/=-]+"
+)
+_SENSITIVE_METADATA_KEY_RE = re.compile(
+    r"(?i)(?:secret|token|password|passwd|api_key|apikey|authorization|cookie|credential)"
+)
+
+_WINDOWS_ILLEGAL_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+        "COM\xb9",
+        "COM\xb2",
+        "COM\xb3",
+        "LPT\xb9",
+        "LPT\xb2",
+        "LPT\xb3",
+    }
+)
+
+
+def _is_x_weight_one_codepoint(cp: int) -> bool:
+    """Return True if Unicode codepoint has weight 1 under twitter-text v3."""
+    return (
+        0x0000 <= cp <= 0x10FF
+        or 0x2000 <= cp <= 0x200D
+        or 0x2010 <= cp <= 0x201F
+        or 0x2032 <= cp <= 0x2037
+    )
+
+
+def compute_x_weighted_length(text: str) -> int:
+    """Compute X (Twitter) v3 weighted character length (URLs=23, CJK/Emoji=2, Latin/ASCII=1)."""
+    if not text:
+        return 0
+    normalized = unicodedata.normalize("NFC", text)
+    weight = 0
+
+    remaining_parts: list[str] = []
+    last_idx = 0
+    for match in _X_URL_RE.finditer(normalized):
+        start, end = match.span()
+        url_str = match.group(0)
+        stripped_url = url_str.rstrip(".,!?;:")
+        trailing = url_str[len(stripped_url) :]
+        remaining_parts.append(normalized[last_idx:start])
+        weight += _X_URL_WEIGHT
+        if trailing:
+            remaining_parts.append(trailing)
+        last_idx = end
+    remaining_parts.append(normalized[last_idx:])
+    non_url_text = "".join(remaining_parts)
+
+    non_emoji_parts: list[str] = []
+    last_idx = 0
+    for match in _EMOJI_GRAPHEME_RE.finditer(non_url_text):
+        start, end = match.span()
+        non_emoji_parts.append(non_url_text[last_idx:start])
+        weight += 2
+        last_idx = end
+    non_emoji_parts.append(non_url_text[last_idx:])
+
+    for ch in "".join(non_emoji_parts):
+        weight += 1 if _is_x_weight_one_codepoint(ord(ch)) else 2
+    return weight
+
+
+def _normalize_url_for_host_check(url: str) -> str:
+    lowered = url.lower()
+    if lowered.startswith("//"):
+        return f"https:{url}"
+    if not lowered.startswith(("http://", "https://")):
+        return f"https://{url}"
+    return url
+
 
 def _is_wechat_internal_url(url: str) -> bool:
-    """Return True if a URL belongs to WeChat Official Account internal domains."""
+    """Return True if a clickable link URL belongs to WeChat Official Account internal domains."""
     try:
-        host = (urlparse(url).hostname or "").lower()
+        host = (urlparse(_normalize_url_for_host_check(url)).hostname or "").lower()
     except ValueError:
         return False
     return host == "mp.weixin.qq.com" or host.endswith(".weixin.qq.com")
+
+
+def _is_wechat_cdn_image_url(url: str) -> bool:
+    """Return True if an image URL belongs to WeChat MP material CDN."""
+    try:
+        host = (urlparse(_normalize_url_for_host_check(url)).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("mmbiz.qpic.cn", "mp.weixin.qq.com") or host.endswith(
+        (".qpic.cn", ".qlogo.cn", ".weixin.qq.com")
+    )
 
 
 def _strip_wechat_footnote_sections(text: str) -> str:
@@ -57,13 +187,124 @@ def _strip_wechat_footnote_sections(text: str) -> str:
     return "\n".join(kept_lines)
 
 
-def _redact_values(message: str, sensitive_values: list[str | None]) -> str:
-    """Redact any non-empty sensitive credential values from diagnostic messages."""
+def _redact_values(message: str, sensitive_values: list[str | None] | None = None) -> str:
+    """Redact explicit secret values (raw & URL-encoded) and generic token/auth patterns."""
+    if not message:
+        return message
     sanitized = message
-    for val in sensitive_values:
-        if val:
-            sanitized = sanitized.replace(val, "***REDACTED***")
+    non_empty = sorted((v for v in (sensitive_values or []) if v), key=len, reverse=True)
+    for val in non_empty:
+        sanitized = sanitized.replace(val, "***REDACTED***")
+        if len(val) >= 4:
+            for encoded in (quote(val, safe=""), quote_plus(val)):
+                if encoded != val:
+                    sanitized = sanitized.replace(encoded, "***REDACTED***")
+    sanitized = _GENERIC_JSON_SECRET_RE.sub(r'"\1": "***REDACTED***"', sanitized)
+    sanitized = _BEARER_HEADER_RE.sub(r"\1 ***REDACTED***", sanitized)
+    sanitized = _GENERIC_QUERY_SECRET_RE.sub(r"\1\2***REDACTED***", sanitized)
     return sanitized
+
+
+def _sanitize_metadata_dict(data: Any) -> Any:
+    """Recursively scrub sensitive keys/values from metadata dicts before writing manifests or MCP payloads."""
+    if isinstance(data, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in data.items():
+            key_str = str(k)
+            if _SENSITIVE_METADATA_KEY_RE.search(key_str):
+                cleaned[key_str] = "***REDACTED***"
+            else:
+                cleaned[key_str] = _sanitize_metadata_dict(v)
+        return cleaned
+    if isinstance(data, list):
+        return [_sanitize_metadata_dict(item) for item in data]
+    if isinstance(data, str):
+        return _redact_values(data)
+    return data
+
+
+def _sanitize_windows_component(raw: str, fallback: str = "artifact", max_len: int = 120) -> str:
+    """Sanitize a single path segment for safe cross-platform & Windows NTFS creation."""
+    cleaned = _WINDOWS_ILLEGAL_CHARS_RE.sub("_", raw)
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = re.sub(r"_+", "_", cleaned)
+    cleaned = cleaned.lstrip(" ").rstrip(" .")
+    if not cleaned or cleaned in (".", "..") or cleaned.strip("_.") == "":
+        cleaned = fallback
+
+    stem, dot, ext = cleaned.partition(".")
+    if stem.upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"safe_{stem}{dot}{ext}"
+
+    if len(cleaned) > max_len:
+        if dot and len(ext) < 20:
+            keep = max(1, max_len - len(ext) - 1)
+            cleaned = f"{cleaned[:keep].rstrip(' .')}.{ext}"
+        else:
+            cleaned = cleaned[:max_len].rstrip(" .")
+    return cleaned or fallback
+
+
+def _parse_timestamp_seconds(raw_ts: str) -> int | None:
+    """Convert MM:SS or HH:MM:SS into total seconds, returning None if out-of-range."""
+    parts = [int(p) for p in raw_ts.split(":")]
+    if len(parts) == 2:
+        minutes, seconds = parts
+        return None if seconds >= 60 else minutes * 60 + seconds
+    if len(parts) == 3:
+        hours, minutes, seconds = parts
+        return None if (minutes >= 60 or seconds >= 60) else hours * 3600 + minutes * 60 + seconds
+    return None
+
+
+def _validate_chapter_timestamps(
+    raw_timestamps: list[str],
+    platform_label: str,
+    *,
+    require_zero_start: bool,
+) -> list[str]:
+    """Validate optional 00:00 starting anchor and strictly ascending timestamp progression."""
+    if not raw_timestamps:
+        if require_zero_start:
+            return [f"{platform_label} requires chapters starting with '00:00'."]
+        return []
+
+    warnings: list[str] = []
+    parsed: list[tuple[str, int]] = []
+    for ts in raw_timestamps:
+        sec = _parse_timestamp_seconds(ts)
+        if sec is None:
+            warnings.append(
+                f"{platform_label} contains invalid chapter timestamp '{ts}' (minutes/seconds must be < 60)."
+            )
+        else:
+            parsed.append((ts, sec))
+
+    if not parsed:
+        return warnings
+
+    first_raw, first_sec = parsed[0]
+    if require_zero_start and first_sec != 0:
+        warnings.append(
+            f"{platform_label} chapters must start at '00:00' (found first timestamp '{first_raw}')."
+        )
+
+    prev_raw, prev_sec = parsed[0]
+    for curr_raw, curr_sec in parsed[1:]:
+        if curr_sec == prev_sec:
+            warnings.append(
+                f"{platform_label} chapter timestamps must be strictly ascending: "
+                f"duplicate timestamp '{curr_raw}' detected."
+            )
+        elif curr_sec < prev_sec:
+            warnings.append(
+                f"{platform_label} chapter timestamps are out of order (not in ascending order): "
+                f"'{curr_raw}' appears after '{prev_raw}' (chapters must start at '00:00' and increase)."
+            )
+        else:
+            prev_raw, prev_sec = curr_raw, curr_sec
+    return warnings
 
 
 def _wrap_wechat_inline_html(title: str, subtitle: str, rendered_html: str, body_text: str) -> str:
@@ -179,19 +420,26 @@ class BasePlatformConnector(PlatformConnectorProtocol):
                 for idx, tweet in enumerate(artifact.thread_items, start=1):
                     if not tweet.strip():
                         warnings.append(f"X thread item #{idx} is empty.")
-                    elif len(tweet) > self.spec.body_max_length:
-                        warnings.append(
-                            f"X thread item #{idx} length ({len(tweet)}) exceeds "
-                            f"{self.spec.body_max_length} characters."
-                        )
+                    else:
+                        w_len = compute_x_weighted_length(tweet)
+                        if w_len > self.spec.body_max_length:
+                            warnings.append(
+                                f"X thread item #{idx} weighted length ({w_len}, raw {len(tweet)}) "
+                                f"exceeds {self.spec.body_max_length} characters."
+                            )
             else:
                 if not (artifact.body_text.strip() or artifact.title.strip()):
                     warnings.append("X post has empty body_text and empty thread_items.")
-                if len(artifact.body_text) > self.spec.body_max_length:
-                    warnings.append(
-                        f"X post body length ({len(artifact.body_text)}) exceeds "
-                        f"{self.spec.body_max_length} characters."
+                else:
+                    single_source = (
+                        artifact.body_text if artifact.body_text.strip() else artifact.title
                     )
+                    w_len = compute_x_weighted_length(single_source)
+                    if w_len > self.spec.body_max_length:
+                        warnings.append(
+                            f"X post body weighted length ({w_len}, raw {len(single_source)}) "
+                            f"exceeds {self.spec.body_max_length} characters."
+                        )
         else:
             if len(artifact.body_text) > self.spec.body_max_length:
                 warnings.append(
@@ -247,10 +495,18 @@ class BasePlatformConnector(PlatformConnectorProtocol):
                     leaked_urls.append(md_url)
 
             body_without_footnotes = _strip_wechat_footnote_sections(artifact.body_text)
-            html_without_footnotes = _strip_wechat_footnote_sections(artifact.rendered_html)
-            for raw_url in _RAW_URL_RE.findall(f"{body_without_footnotes}\n{html_without_footnotes}"):
-                normalized = raw_url if raw_url.lower().startswith("http") else f"https://{raw_url}"
-                if not _is_wechat_internal_url(normalized):
+            html_without_imgs = _IMG_TAG_RE.sub("", artifact.rendered_html)
+            html_without_footnotes = _strip_wechat_footnote_sections(html_without_imgs)
+            scan_blob = "\n".join(
+                [
+                    artifact.title,
+                    artifact.subtitle_or_hook,
+                    body_without_footnotes,
+                    html_without_footnotes,
+                ]
+            )
+            for raw_url in _RAW_URL_RE.findall(scan_blob):
+                if not _is_wechat_internal_url(raw_url):
                     leaked_urls.append(raw_url)
 
             if leaked_urls:
@@ -307,10 +563,21 @@ class BasePlatformConnector(PlatformConnectorProtocol):
     def export_ready_bundle(self, artifact: AdaptedArtifact, export_root: str | Path) -> PublishResult:
         """Create a one-click publish-ready local bundle directory for ``artifact``."""
         warnings = self.validate(artifact)
-        bundle_dir = Path(export_root) / f"{self.spec.id.value}_{artifact.id}"
+        export_root_path = Path(export_root)
+        export_root_resolved = export_root_path.resolve()
+        safe_artifact_id = _sanitize_windows_component(artifact.id, fallback="artifact")
+        bundle_dir_name = _sanitize_windows_component(
+            f"{self.spec.id.value}_{safe_artifact_id}",
+            fallback=f"{self.spec.id.value}_artifact",
+        )
+        bundle_dir = export_root_path / bundle_dir_name
+        if bundle_dir.resolve().parent != export_root_resolved:
+            raise ValueError(f"Refusing bundle export outside export_root for artifact id '{artifact.id}'.")
+
         assets_dir = bundle_dir / "assets"
         bundle_dir.mkdir(parents=True, exist_ok=True)
         assets_dir.mkdir(parents=True, exist_ok=True)
+        assets_dir_resolved = assets_dir.resolve()
 
         native_files = self._write_native_copy_files(bundle_dir, artifact)
 
@@ -320,11 +587,21 @@ class BasePlatformConnector(PlatformConnectorProtocol):
         for asset in artifact.assets:
             src_path = Path(asset.path)
             if src_path.is_file():
-                target_name = src_path.name
-                if target_name in used_filenames:
-                    target_name = f"{asset.id}_{target_name}"
-                used_filenames.add(target_name)
+                base_name = _sanitize_windows_component(src_path.name, fallback="asset.bin")
+                safe_asset_id = _sanitize_windows_component(asset.id, fallback="asset")
+                target_name = base_name
+                collision_idx = 1
+                while target_name.lower() in used_filenames:
+                    suffix_tag = safe_asset_id if collision_idx == 1 else f"{safe_asset_id}_{collision_idx}"
+                    target_name = _sanitize_windows_component(
+                        f"{suffix_tag}_{base_name}",
+                        fallback="asset.bin",
+                    )
+                    collision_idx += 1
+                used_filenames.add(target_name.lower())
                 dest_path = assets_dir / target_name
+                if dest_path.resolve().parent != assets_dir_resolved:
+                    raise ValueError(f"Refusing asset copy outside bundle assets dir: '{target_name}'.")
                 shutil.copy2(src_path, dest_path)
                 copied_assets.append(
                     {
@@ -361,9 +638,17 @@ class BasePlatformConnector(PlatformConnectorProtocol):
         if warnings:
             guide_lines.extend(["", "## 发布前合规提醒", ""])
             guide_lines.extend([f"- ⚠️ {w}" for w in warnings])
+        if missing_assets:
+            guide_lines.extend(["", "## 缺失素材提醒 (Missing Assets)", ""])
+            guide_lines.extend([f"- ⚠️ Missing asset file: {p}" for p in missing_assets])
 
         guide_filename = "NEXT_STEPS_发布指引.md"
         (bundle_dir / guide_filename).write_text("\n".join(guide_lines) + "\n", encoding="utf-8")
+
+        artifact_dump = artifact.model_dump(mode="json")
+        for dumped_asset in artifact_dump.get("assets", []):
+            if isinstance(dumped_asset, dict) and "metadata" in dumped_asset:
+                dumped_asset["metadata"] = _sanitize_metadata_dict(dumped_asset["metadata"])
 
         manifest_payload: dict[str, Any] = {
             "artifact_id": artifact.id,
@@ -381,13 +666,16 @@ class BasePlatformConnector(PlatformConnectorProtocol):
             "copied_assets": copied_assets,
             "missing_asset_paths": missing_assets,
             "exported_at": utc_now_iso(),
-            "artifact": artifact.model_dump(mode="json"),
+            "artifact": artifact_dump,
         }
         (bundle_dir / "manifest.json").write_text(
             json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
 
+        missing_suffix = (
+            f" Warning: {len(missing_assets)} missing asset file(s)." if missing_assets else ""
+        )
         return PublishResult(
             artifact_id=artifact.id,
             platform=self.spec.id,
@@ -397,7 +685,7 @@ class BasePlatformConnector(PlatformConnectorProtocol):
             destination=str(bundle_dir),
             message=(
                 f"Exported publish-ready bundle for {self.spec.display_name} to '{bundle_dir}' "
-                f"({', '.join(native_files)})."
+                f"({', '.join(native_files)}).{missing_suffix}"
             ),
             manual_next_steps=checklist,
         )
@@ -412,12 +700,13 @@ class BasePlatformConnector(PlatformConnectorProtocol):
 
     async def fetch_metrics(self) -> AccountMetrics:
         """Return deterministic offline account snapshot when no live API is active."""
+        canonical_mode = get_platform_spec(self.spec.id).default_connector_mode
         return AccountMetrics(
             platform=self.spec.id,
             account_name=f"{self.spec.display_name} Creator",
             account_handle=f"@{self.spec.id.value}_creator",
             connected=False,
-            connector_mode=self.spec.default_connector_mode,
+            connector_mode=canonical_mode,
         )
 
 
@@ -440,15 +729,59 @@ class XiaohongshuConnector(BasePlatformConnector):
     platform_id = PlatformId.XIAOHONGSHU
 
     def _validate_platform_specific(self, artifact: AdaptedArtifact) -> list[str]:
-        has_image = any(
-            asset.kind.lower() == "image" or asset.mime_type.lower().startswith("image/")
+        warnings: list[str] = []
+        image_assets = [
+            asset
             for asset in artifact.assets
-        )
-        if not has_image:
-            return [
+            if asset.kind.lower() == "image" or asset.mime_type.lower().startswith("image/")
+        ]
+        if not image_assets:
+            warnings.append(
                 "Xiaohongshu requires at least one 3:4 visual card image asset in artifact.assets."
-            ]
-        return []
+            )
+        else:
+            for asset in image_assets:
+                if (
+                    asset.width is not None
+                    and asset.height is not None
+                    and asset.width > 0
+                    and asset.height > 0
+                    and asset.width >= asset.height
+                ):
+                    warnings.append(
+                        f"Xiaohongshu image asset '{asset.id}' ({asset.width}x{asset.height}) "
+                        "is not portrait; vertical 3:4 cards are recommended."
+                    )
+
+        xhs_copy = "\n".join(
+            [artifact.title, artifact.subtitle_or_hook, artifact.body_text, *artifact.thread_items]
+        )
+        leadgen_match = _XHS_LEADGEN_TOKEN_RE.search(xhs_copy)
+        if leadgen_match:
+            warnings.append(
+                f"Off-platform lead-gen token '{leadgen_match.group(0)}' detected for {self.spec.display_name}."
+            )
+
+        md_match = _XHS_RAW_MD_RE.search(xhs_copy)
+        if md_match:
+            warnings.append(
+                f"Raw Markdown syntax ('{md_match.group(0).strip()}') detected on {self.spec.display_name}: "
+                "use plain text with Emoji segmentation instead of raw Markdown."
+            )
+
+        for idx, raw_tag in enumerate(artifact.tags, start=1):
+            cleaned_tag = raw_tag.strip().lstrip("#")
+            if not cleaned_tag:
+                warnings.append(f"Xiaohongshu tag #{idx} is empty.")
+            elif re.search(r"[\s#]", cleaned_tag):
+                warnings.append(
+                    f"Xiaohongshu tag '{raw_tag}' contains whitespace or embedded '#' which breaks tag parsing."
+                )
+            elif len(cleaned_tag) > 20:
+                warnings.append(
+                    f"Xiaohongshu tag '{raw_tag}' length ({len(cleaned_tag)}) exceeds 20 characters."
+                )
+        return warnings
 
     def _write_native_copy_files(self, bundle_dir: Path, artifact: AdaptedArtifact) -> list[str]:
         filename = "xiaohongshu_copy.txt"
@@ -475,6 +808,26 @@ class BilibiliConnector(BasePlatformConnector):
     """Connector for Bilibili (B站横屏视频/专栏)."""
 
     platform_id = PlatformId.BILIBILI
+
+    def _validate_platform_specific(self, artifact: AdaptedArtifact) -> list[str]:
+        if artifact.modality == Modality.ARTICLE_MARKDOWN:
+            return []
+        if artifact.show_notes.strip():
+            notes_ts = _TIMESTAMP_RE.findall(artifact.show_notes)
+            if notes_ts:
+                return _validate_chapter_timestamps(
+                    notes_ts,
+                    "Bilibili timeline",
+                    require_zero_start=False,
+                )
+        body_chapter_ts = _LINE_CHAPTER_TIMESTAMP_RE.findall(artifact.body_text)
+        if len(body_chapter_ts) >= 2:
+            return _validate_chapter_timestamps(
+                body_chapter_ts,
+                "Bilibili timeline",
+                require_zero_start=False,
+            )
+        return []
 
     def _write_native_copy_files(self, bundle_dir: Path, artifact: AdaptedArtifact) -> list[str]:
         if artifact.modality == Modality.ARTICLE_MARKDOWN:
@@ -524,9 +877,10 @@ class XConnector(BasePlatformConnector):
         md_filename = "thread_tweets.md"
         md_lines = [f"# X Thread ({total} tweet{'s' if total != 1 else ''})", ""]
         for idx, tweet in enumerate(tweets, start=1):
+            w_len = compute_x_weighted_length(tweet)
             md_lines.extend(
                 [
-                    f"## Tweet {idx}/{total} ({len(tweet)}/280 chars)",
+                    f"## Tweet {idx}/{total} ({len(tweet)} chars, weighted {w_len}/280)",
                     "",
                     tweet,
                     "",
@@ -541,7 +895,13 @@ class XConnector(BasePlatformConnector):
             "tweet_count": total,
             "tags": list(artifact.tags),
             "tweets": [
-                {"index": idx, "char_count": len(tweet), "text": tweet}
+                {
+                    "index": idx,
+                    "char_count": len(tweet),
+                    "weighted_length": compute_x_weighted_length(tweet),
+                    "max_weighted_length": self.spec.body_max_length,
+                    "text": tweet,
+                }
                 for idx, tweet in enumerate(tweets, start=1)
             ],
         }
@@ -645,6 +1005,49 @@ class CsdnConnector(BasePlatformConnector):
 
     platform_id = PlatformId.CSDN
 
+    def _validate_platform_specific(self, artifact: AdaptedArtifact) -> list[str]:
+        warnings: list[str] = []
+        body = artifact.body_text
+
+        in_fence = False
+        fence_char = ""
+        fence_len = 0
+        for line_no, line in enumerate(body.splitlines(), start=1):
+            match = _MD_FENCE_RE.match(line)
+            if not match:
+                continue
+            marker, rest = match.group(1), match.group(2)
+            if not in_fence:
+                if marker[0] == "`" and "`" in rest:
+                    continue
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                if not rest.strip():
+                    warnings.append(
+                        f"CSDN code fence at line {line_no} is missing an explicit language identifier "
+                        "(e.g. '```python')."
+                    )
+            else:
+                if marker[0] == fence_char and len(marker) >= fence_len and not rest.strip():
+                    in_fence = False
+
+        if in_fence:
+            warnings.append("CSDN Markdown body contains an unclosed fenced code block.")
+
+        if len(artifact.subtitle_or_hook) > 256:
+            warnings.append(
+                f"CSDN summary (subtitle_or_hook) length ({len(artifact.subtitle_or_hook)}) "
+                "exceeds 256-character abstract limit."
+            )
+
+        lower_body = body.strip().lower()
+        if "[toc]" not in lower_body[:200] and "[toc]" in lower_body[200:]:
+            warnings.append(
+                "CSDN [TOC] directive should be placed near the top of body_text (within first 200 chars)."
+            )
+        return warnings
+
     def _write_native_copy_files(self, bundle_dir: Path, artifact: AdaptedArtifact) -> list[str]:
         filename = "article.md"
         body = artifact.body_text.strip()
@@ -672,9 +1075,45 @@ class WechatMpConnector(BasePlatformConnector):
     platform_id = PlatformId.WECHAT_MP
 
     def _validate_platform_specific(self, artifact: AdaptedArtifact) -> list[str]:
+        warnings: list[str] = []
         if not artifact.rendered_html.strip():
-            return ["WeChat MP requires non-empty inline-CSS rendered_html."]
-        return []
+            warnings.append("WeChat MP requires non-empty inline-CSS rendered_html.")
+        else:
+            for raw_src in _IMG_SRC_ATTR_RE.findall(artifact.rendered_html):
+                img_src = raw_src.strip()
+                lowered_src = img_src.lower()
+                if not img_src:
+                    warnings.append("Invalid empty image src detected in WeChat MP rendered_html.")
+                elif lowered_src.startswith("http://"):
+                    warnings.append(
+                        f"Insecure non-HTTPS image src detected in WeChat MP rendered_html ('{img_src}'): use https://."
+                    )
+                elif lowered_src.startswith("data:"):
+                    if not lowered_src.startswith("data:image/"):
+                        warnings.append(
+                            f"Unsupported non-image data URI in WeChat MP image src ('{img_src[:40]}')."
+                        )
+                elif lowered_src.startswith(("https://", "//")):
+                    if not _is_wechat_cdn_image_url(img_src):
+                        warnings.append(
+                            f"External hotlinked image src detected in WeChat MP rendered_html ('{img_src}'): "
+                            "upload images to WeChat MP material CDN (mmbiz.qpic.cn)."
+                        )
+                elif ":" in img_src:
+                    warnings.append(
+                        f"Unsupported or unsafe image src scheme detected in WeChat MP rendered_html ('{img_src}')."
+                    )
+
+            if _WECHAT_FORBIDDEN_HTML_TAG_RE.search(artifact.rendered_html):
+                warnings.append(
+                    "WeChat MP rendered_html contains <script> or <iframe> tags that WeChat editor strips."
+                )
+
+        if len(artifact.subtitle_or_hook) > 120:
+            warnings.append(
+                f"WeChat MP digest/subtitle length ({len(artifact.subtitle_or_hook)}) exceeds 120-character limit."
+            )
+        return warnings
 
     def _write_native_copy_files(self, bundle_dir: Path, artifact: AdaptedArtifact) -> list[str]:
         filename = "wechat_article.html"
@@ -832,11 +1271,16 @@ class XiaoyuzhouConnector(BasePlatformConnector):
     platform_id = PlatformId.XIAOYUZHOU
 
     def _validate_platform_specific(self, artifact: AdaptedArtifact) -> list[str]:
-        if "00:00" not in artifact.show_notes:
+        timestamps = _TIMESTAMP_RE.findall(artifact.show_notes)
+        if not timestamps:
             return [
                 "Xiaoyuzhou show_notes must contain a '00:00' starting timestamp anchor."
             ]
-        return []
+        return _validate_chapter_timestamps(
+            timestamps,
+            "Xiaoyuzhou show_notes",
+            require_zero_start=True,
+        )
 
     def _write_native_copy_files(self, bundle_dir: Path, artifact: AdaptedArtifact) -> list[str]:
         filename = "shownotes_and_script.md"
@@ -870,20 +1314,18 @@ class YoutubeConnector(BasePlatformConnector):
     platform_id = PlatformId.YOUTUBE
 
     def _validate_platform_specific(self, artifact: AdaptedArtifact) -> list[str]:
-        has_zero_in_notes = "00:00" in artifact.show_notes
-        has_zero_in_body = "00:00" in artifact.body_text
-        if not (has_zero_in_notes or has_zero_in_body):
+        notes_ts = _TIMESTAMP_RE.findall(artifact.show_notes) if artifact.show_notes.strip() else []
+        body_ts = _TIMESTAMP_RE.findall(artifact.body_text) if artifact.body_text.strip() else []
+        chosen_ts = notes_ts if notes_ts else body_ts
+        if not chosen_ts:
             return [
                 "YouTube requires chapters starting with '00:00' in show_notes or body_text."
             ]
-
-        chapter_source = artifact.show_notes if artifact.show_notes.strip() else artifact.body_text
-        timestamps = _TIMESTAMP_RE.findall(chapter_source)
-        if timestamps and timestamps[0] not in ("00:00", "0:00"):
-            return [
-                f"YouTube chapters must start at '00:00' (found first timestamp '{timestamps[0]}')."
-            ]
-        return []
+        return _validate_chapter_timestamps(
+            chosen_ts,
+            "YouTube",
+            require_zero_start=True,
+        )
 
     def _compose_description(self, artifact: AdaptedArtifact) -> str:
         desc = artifact.body_text.strip()
@@ -981,6 +1423,20 @@ class YoutubeConnector(BasePlatformConnector):
                         )
                     upload_url = init_resp.headers.get("Location")
                     if upload_url:
+                        parsed_upload = urlparse(upload_url)
+                        upload_host = (parsed_upload.hostname or "").lower()
+                        if parsed_upload.scheme != "https" or not (
+                            upload_host == "googleapis.com" or upload_host.endswith(".googleapis.com")
+                        ):
+                            return PublishResult(
+                                artifact_id=artifact.id,
+                                platform=PlatformId.YOUTUBE,
+                                connector_mode=ConnectorMode.OFFICIAL_API,
+                                success=False,
+                                status="failed",
+                                destination="https://www.googleapis.com/upload/youtube/v3/videos",
+                                message="YouTube resumable upload rejected untrusted Location redirect host.",
+                            )
                         put_resp = await client.put(
                             upload_url,
                             headers={
