@@ -909,3 +909,30 @@ async def test_orchestrator_flaky_llm_l2_downgrade_and_empty_sections(tmp_path: 
     assert res.video_asset is not None
     assert "downgraded" in res.video_asset.metadata.get("l2_fallback_note", "").lower()
     assert Path(res.video_asset.path).read_bytes()[4:8] == b"ftyp"
+
+
+def test_mono_font_candidates_prioritize_cjk_and_verify_truetype_loadability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from content_space.pipeline import visual_renderer as vr
+
+    mono = vr._MONO_FONT_CANDIDATES
+    mac_cjk_idx = mono.index("/System/Library/Fonts/Hiragino Sans GB.ttc")
+    mac_menlo_idx = mono.index("/System/Library/Fonts/Menlo.ttc")
+    assert mac_cjk_idx < mac_menlo_idx
+
+    linux_cjk_idx = mono.index("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc")
+    linux_dejavu_idx = mono.index("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+    assert linux_cjk_idx < linux_dejavu_idx
+
+    # Verify resolve_cjk_font_path skips existing but unloadable/corrupt font files
+    c0, c1 = mono[0], mono[1]
+    monkeypatch.setattr(vr.os.path, "exists", lambda p: p in (c0, c1))
+
+    def _fake_truetype(font_path: str, size: int = 24) -> object:
+        if font_path == c0:
+            raise OSError("corrupt or unsupported font collection")
+        return object()
+
+    monkeypatch.setattr(vr.ImageFont, "truetype", _fake_truetype)
+    assert vr.resolve_cjk_font_path(mono=True) == c1

@@ -136,18 +136,64 @@ def get_uv_install_hint(platform_name: str | None = None) -> str:
     return "curl -LsSf https://astral.sh/uv/install.sh | sh"
 
 
+_MACOS_GUI_DEFAULT_DIRS: frozenset[str] = frozenset({"/usr/bin", "/bin", "/usr/local/bin"})
+
+
+def _get_uv_fallback_candidates(platform_name: str | None = None) -> list[Path]:
+    """Return common per-OS user/package-manager `uv` binary paths outside minimal GUI PATH."""
+    plat = normalize_platform(platform_name)
+    home = Path.home()
+    if plat == "win32":
+        user_profile = Path(os.environ["USERPROFILE"]) if os.environ.get("USERPROFILE") else home
+        local_app_data = (
+            Path(os.environ["LOCALAPPDATA"])
+            if os.environ.get("LOCALAPPDATA")
+            else (user_profile / "AppData" / "Local")
+        )
+        return [
+            user_profile / ".local" / "bin" / "uv.exe",
+            local_app_data / "Microsoft" / "WinGet" / "Links" / "uv.exe",
+            user_profile / ".cargo" / "bin" / "uv.exe",
+        ]
+    return [
+        home / ".local" / "bin" / "uv",
+        Path("/opt/homebrew/bin/uv"),
+        Path("/usr/local/bin/uv"),
+        home / ".cargo" / "bin" / "uv",
+    ]
+
+
 def check_uv_installed(
     platform_name: str | None = None,
-    which_fn: Any = shutil.which,
+    which_fn: Any = None,
+    *,
+    search_fallback_paths: bool | None = None,
 ) -> dict[str, Any]:
-    """Check whether `uv` is available on PATH without mutating state."""
-    uv_path = which_fn("uv")
-    hint = get_uv_install_hint(platform_name)
+    """Check whether `uv` is available on PATH (or common install paths) without mutating state."""
+    plat = normalize_platform(platform_name)
+    resolved_which = shutil.which if which_fn is None else which_fn
+    use_fallbacks = (which_fn is None) if search_fallback_paths is None else bool(search_fallback_paths)
+
+    uv_path = resolved_which("uv")
+    found_via_fallback = False
+    if not uv_path and use_fallbacks:
+        for candidate in _get_uv_fallback_candidates(plat):
+            try:
+                if candidate.is_file():
+                    uv_path = str(candidate)
+                    found_via_fallback = True
+                    break
+            except OSError:
+                continue
+
+    hint = get_uv_install_hint(plat)
     if not uv_path:
         return {
             "available": False,
+            "path": None,
             "version": None,
             "install_hint": hint,
+            "gui_path_tip": None,
             "detail": f"uv not found on PATH. Install with: {hint}",
         }
 
@@ -167,11 +213,27 @@ def check_uv_installed(
     except (OSError, subprocess.TimeoutExpired, ValueError):
         version_text = None
 
+    gui_path_tip: str | None = None
+    if plat == "darwin":
+        uv_dir = Path(uv_path).parent.as_posix().rstrip("/") or "/"
+        if uv_dir not in _MACOS_GUI_DEFAULT_DIRS:
+            gui_path_tip = (
+                "macOS GUI PATH tip: uv is outside /usr/bin:/bin:/usr/local/bin; run "
+                '`sudo mkdir -p /usr/local/bin && sudo ln -sf "$(command -v uv)" /usr/local/bin/uv` '
+                "so Finder/Dock-launched Antigravity locates uv."
+            )
+
+    location_note = f"at {uv_path} (fallback path)" if found_via_fallback else "on PATH"
+    base_detail = f"{version_text or 'uv'} available {location_note}"
+    detail = f"{base_detail} — {gui_path_tip}" if gui_path_tip else base_detail
+
     return {
         "available": True,
+        "path": str(uv_path),
         "version": version_text or "uv (detected)",
         "install_hint": hint,
-        "detail": f"{version_text or 'uv'} available on PATH",
+        "gui_path_tip": gui_path_tip,
+        "detail": detail,
     }
 
 
@@ -323,21 +385,43 @@ def ensure_env_file(
             "detail": ".env.example is missing; skipped .env creation.",
         }
 
-    # 3. Atomic exclusive creation with 0o600 permissions & O_NOFOLLOW from byte zero
+    # 3. Atomic exclusive creation with 0o600 permissions & O_NOFOLLOW | O_BINARY from byte zero
     try:
         template_bytes = example_path.read_bytes()
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
         fd = os.open(str(env_path), flags, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(template_bytes)
     except FileExistsError:
+        if not env_path.is_symlink() and env_path.is_file():
+            return {
+                "ok": True,
+                "env_present": True,
+                "created": False,
+                "overwritten": False,
+                "refused": False,
+                "detail": ".env already exists (preserved untouched; contents never read or echoed).",
+            }
+        race_reason = "env_is_symlink" if env_path.is_symlink() else "env_not_regular_file"
+        race_detail = (
+            "Refused: .env is a symlink (use a regular local file; never symlink .env)."
+            if race_reason == "env_is_symlink"
+            else "Refused: .env exists but is not a regular file (e.g., directory or special file)."
+        )
         return {
-            "ok": True,
-            "env_present": True,
+            "ok": False,
+            "env_present": False,
             "created": False,
             "overwritten": False,
-            "refused": False,
-            "detail": ".env already exists (preserved untouched; contents never read or echoed).",
+            "refused": True,
+            "reason": race_reason,
+            "detail": race_detail,
         }
     except OSError as exc:
         return {
@@ -466,7 +550,7 @@ def build_bootstrap_report(
     init_env: bool = False,
     skip_doctor: bool = False,
     platform_name: str | None = None,
-    which_fn: Any = shutil.which,
+    which_fn: Any = None,
 ) -> dict[str, Any]:
     """Assemble full cross-platform health report (zero secrets, JSON-serializable)."""
     host_plat = normalize_platform(None)

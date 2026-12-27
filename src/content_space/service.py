@@ -667,6 +667,7 @@ class ContentSpaceService:
         workspace_dir: Path | str | None = None,
         live_platform_api: bool = False,
         auto_seed: bool = True,
+        eager_seed: bool = True,
     ) -> None:
         self._state_lock = threading.RLock()
         if settings is not None:
@@ -702,9 +703,10 @@ class ContentSpaceService:
             triage_engine=self.triage_engine,
         )
         self._auto_seed = bool(auto_seed)
+        self._eager_seed = bool(eager_seed)
         self._seeded_done = False
 
-        if self._auto_seed:
+        if self._auto_seed and self._eager_seed:
             self.ensure_seeded()
 
     def __enter__(self) -> ContentSpaceService:
@@ -859,7 +861,7 @@ class ContentSpaceService:
             art = art_by_plat.get(pid)
             base = _INITIAL_ACTIVITY_BASELINES[pid]
             studio_url = PLATFORM_STUDIO_URLS[pid]
-            raw_ext = art.external_url_or_path if (art is not None and art.external_url_or_path) else studio_url
+            raw_ext = art.external_url_or_path.strip() if (art is not None and art.external_url_or_path) else ""
             activities.append(
                 {
                     "post_id": f"post_{pid.value}_01",
@@ -908,7 +910,7 @@ class ContentSpaceService:
             now = utc_now_iso()
             for art in artifacts:
                 studio_url = PLATFORM_STUDIO_URLS[art.platform]
-                ext_url = self.settings.redact_text(art.external_url_or_path or studio_url)
+                ext_url = self.settings.redact_text(art.external_url_or_path.strip()) if art.external_url_or_path else ""
                 safe_title = self.settings.redact_text(art.title)
                 if art.id in by_artifact_id:
                     idx = by_artifact_id[art.id]
@@ -1027,7 +1029,16 @@ class ContentSpaceService:
         if not text:
             return True
         reason = (draft.triage_reason or "").lower()
-        if reason.startswith(("security_prompt_injection", "security_phishing", "spam", "leadgen")):
+        if reason.startswith(
+            (
+                "security_prompt_injection",
+                "security_url_or_phishing_risk",
+                "security_phishing",
+                "low_noise",
+                "spam",
+                "leadgen",
+            )
+        ) or "base=low_noise:" in reason:
             return True
         likes = max(0, int(draft.comment.likes))
         if draft.priority == CommentPriority.LOW_NOISE and likes < 50:
@@ -1132,6 +1143,20 @@ class ContentSpaceService:
         threshold = max(0, min(100, int(round(raw_score))))
         safe_limit = _coerce_safe_int(limit, "limit", default=25, min_val=1, max_val=200)
 
+        raw_history = self.store.get_setting("direct_reply_history", [])
+        history_by_reply_id: dict[str, dict[str, Any]] = {}
+        history_by_comment_id: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_history, list):
+            for entry in raw_history:
+                if not isinstance(entry, dict):
+                    continue
+                h_rid = str(entry.get("reply_id") or "").strip()
+                h_cid = str(entry.get("comment_id") or "").strip()
+                if h_rid:
+                    history_by_reply_id.setdefault(h_rid, entry)
+                if h_cid:
+                    history_by_comment_id.setdefault(h_cid, entry)
+
         qualifying: list[dict[str, Any]] = []
         plat_counts: dict[str, int] = {}
 
@@ -1165,6 +1190,22 @@ class ContentSpaceService:
 
             pkey = draft.comment.platform.value
             plat_counts[pkey] = plat_counts.get(pkey, 0) + 1
+            default_studio_url = PLATFORM_STUDIO_URLS[draft.comment.platform]
+            receipt = history_by_reply_id.get(draft.id) or (
+                history_by_comment_id.get(draft.comment.id) if draft.comment.id else None
+            )
+            replied_text = (
+                self.settings.redact_text(str(receipt.get("reply_text") or ""))
+                if receipt is not None
+                else ""
+            )
+            replied_at = str(receipt.get("replied_at") or "") if receipt is not None else ""
+            dispatch_mode = str(receipt.get("mode") or "") if receipt is not None else ""
+            item_studio_url = (
+                self.settings.redact_text(str(receipt.get("studio_url") or "")) or default_studio_url
+                if receipt is not None
+                else default_studio_url
+            )
             qualifying.append(
                 {
                     "reply_id": draft.id,
@@ -1183,7 +1224,10 @@ class ContentSpaceService:
                     "why_valuable": self.settings.redact_text(why),
                     "suggested_reply": self.settings.redact_text(draft.suggested_reply),
                     "alternative_reply": self.settings.redact_text(draft.alternative_reply),
-                    "studio_url": PLATFORM_STUDIO_URLS[draft.comment.platform],
+                    "replied_text": replied_text,
+                    "replied_at": replied_at,
+                    "dispatch_mode": dispatch_mode,
+                    "studio_url": item_studio_url,
                     "created_at": draft.created_at,
                 }
             )
@@ -1404,6 +1448,7 @@ class ContentSpaceService:
         artifact = self.store.get_artifact(clean_id)
         if artifact is None:
             raise ValueError(f"Artifact not found: {self.settings.redact_text(clean_id)}")
+        prev_publish_status = (artifact.publish_status or "").strip().lower()
 
         bridge = self.platform_registry.get_mcp_bridge(artifact.platform)
         bridge_secrets: list[str] = []
@@ -1422,13 +1467,19 @@ class ContentSpaceService:
         artifact.external_url_or_path = redact_payload(artifact.external_url_or_path, self.settings, bridge_secrets)
 
         with self._state_lock:
+            stored_before = self.store.get_artifact(clean_id)
+            prior_status = (
+                (stored_before.publish_status if stored_before is not None else prev_publish_status) or ""
+            ).strip().lower()
+            was_unpublished = prior_status in ("", "draft", "ready", "failed")
             self.store.save_artifact(artifact)
             post_activities = self._upsert_post_activities_for_artifacts([artifact])
             if publish_result.success:
                 existing_metric = self.store.get_metrics(artifact.platform)
                 if existing_metric is not None:
                     existing_metric.top_recent_post = self.settings.redact_text(artifact.title)
-                    existing_metric.published_posts_count += 1
+                    if was_unpublished:
+                        existing_metric.published_posts_count += 1
                     existing_metric.updated_at = utc_now_iso()
                     self.store.upsert_metrics(existing_metric)
             metrics = self._synchronize_account_metrics()
@@ -1515,7 +1566,7 @@ class ContentSpaceService:
                     act["comments_delta"] = int(act.get("comments_delta", 0)) + 1
                     act["updated_at"] = utc_now_iso()
                     break
-            self._save_post_activities(activities)
+            activities = self._save_post_activities(activities)
 
             metric = self.store.get_metrics(plat)
             if metric is not None:
@@ -1530,6 +1581,7 @@ class ContentSpaceService:
             {
                 "reply_draft": draft.model_dump(mode="json"),
                 "replies": [r.model_dump(mode="json") for r in self.store.list_reply_drafts()],
+                "post_activities": activities,
                 "curated_feedback": curated_feedback,
                 "metrics": [m.model_dump(mode="json") for m in metrics],
             }
@@ -1769,7 +1821,7 @@ class ContentSpaceService:
             connector = self.platform_registry.get_connector(plat)
             has_live_source = (
                 (bridge is not None and bridge.enabled and bool(bridge.metrics_tool_name))
-                or (self.platform_registry.live_api and connector._has_live_credentials())
+                or (self.platform_registry.live_api and connector.has_live_credentials())
             )
             if has_live_source:
                 try:
@@ -1893,7 +1945,7 @@ class ContentSpaceService:
                                 "views_delta": v_inc,
                                 "likes_delta": l_inc,
                                 "comments_delta": 0,
-                                "external_url": studio_url,
+                                "external_url": "",
                                 "studio_url": studio_url,
                                 "updated_at": now,
                             }
@@ -1913,6 +1965,8 @@ class ContentSpaceService:
                         "timestamp": now,
                         "platform": "multi" if len(target_platforms) > 1 else target_platforms[0].value,
                         "kind": "engagement_delta",
+                        "views_delta": new_views_delta,
+                        "likes_delta": new_likes_delta,
                         "summary": f"实时同步 {len(target_platforms)} 个平台：新增阅读/播放 +{new_views_delta}，新增点赞 +{new_likes_delta}",
                     }
                 )
@@ -1937,7 +1991,11 @@ class ContentSpaceService:
                             "platform": c_plat.value,
                             "kind": "new_comment",
                             "reply_id": draft.id,
+                            "comment_id": draft.comment.id,
                             "priority": draft.priority.value,
+                            "author_name": self.settings.redact_text(draft.comment.author_name),
+                            "post_title": self.settings.redact_text(draft.comment.post_title),
+                            "content": self.settings.redact_text(draft.comment.content),
                             "summary": f"[{c_plat.value}] 新评论来自 {draft.comment.author_name}（{draft.priority.value}）：{draft.comment.content[:46]}…",
                         }
                     )
@@ -2089,7 +2147,7 @@ class ContentSpaceService:
                 dispatch_message = (
                     f"外部 MCP 桥接 '{bridge.server_name}' 未暴露实时评论直回接口，已安全记录本地已发送状态并附后台深链：{studio_url}"
                 )
-        elif self.platform_registry.live_api and connector._has_live_credentials():
+        elif self.platform_registry.live_api and connector.has_live_credentials():
             dispatch_mode = "official_api_queued"
             destination = studio_url
             dispatch_message = f"已通过 {target_plat.value} 官方连接器排队提交评论回复。"

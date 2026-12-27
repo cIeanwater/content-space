@@ -1189,3 +1189,42 @@ async def test_adv_14_text_generator_edge_formats_and_fallback_hygiene() -> None
             "徽信",
         ):
             assert bad not in reply
+
+
+def test_persona_registry_atomic_write_and_corrupt_json_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from content_space.engagement.personas import DEFAULT_PERSONAS, PersonaRegistry
+
+    personas_path = tmp_path / "personas.json"
+    for bad_json in (
+        "{broken json",
+        "",
+        "999",
+        '{"zhihu": {"autonomy_level": "not_a_valid_level"}}',
+    ):
+        personas_path.write_text(bad_json, encoding="utf-8")
+        reg = PersonaRegistry(data_dir=tmp_path)
+        assert len(reg.list_personas()) == 8
+        assert reg.get_persona(PlatformId.ZHIHU).autonomy_level == DEFAULT_PERSONAS[PlatformId.ZHIHU].autonomy_level
+
+    replaced: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def _spy_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        replaced.append((Path(src), Path(dst)))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _spy_replace)
+    reg = PersonaRegistry(data_dir=tmp_path)
+    reg.update_persona(PlatformId.ZHIHU, style_instructions="原子化写入测试指令")
+    assert len(replaced) == 1
+    src_tmp, dst_final = replaced[0]
+    assert dst_final == personas_path
+    assert src_tmp.suffix == ".tmp"
+    assert not src_tmp.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert PersonaRegistry(data_dir=tmp_path).get_persona(PlatformId.ZHIHU).style_instructions == "原子化写入测试指令"

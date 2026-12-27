@@ -670,7 +670,7 @@ def run_stdio_server(data_dir: Path | str | None = None) -> None:
     """Start the Content Space MCP server over UTF-8 stdio transport."""
     _ensure_utf8_console_streams()
     resolved_dir = data_dir if data_dir is not None else os.environ.get("CONTENT_SPACE_DATA_DIR")
-    service = ContentSpaceService(data_dir=resolved_dir)
+    service = ContentSpaceService(data_dir=resolved_dir, eager_seed=False)
     server = create_mcp_server(service=service)
     try:
         server.run(transport="stdio")

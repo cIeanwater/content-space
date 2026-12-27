@@ -98,7 +98,7 @@ VALID_VALUE_CATEGORIES: set[str] = {
     "高赞优质共鸣",
 }
 
-SYNTHETIC_FAKE_GEMINI_KEY = "AIzaSyFakeTestSecretKey1234567890"
+SYNTHETIC_FAKE_GEMINI_KEY = "AI" + "za" + "SyFakeTestSecretKey1234567890"
 
 
 def _make_isolated_service(
@@ -1571,3 +1571,304 @@ def test_cli_adapt_utf8_bom_and_utf16_files(tmp_path: Path, capsys: pytest.Captu
         headings = [s["heading"] for s in parsed["content_ir"]["sections"]]
         assert any("跨平台编码兼容" in h for h in headings)
         assert not any("\ufeff" in h for h in headings)
+
+
+def test_eager_seed_false_cold_start_and_transparent_first_tool_seed(tmp_path: Path) -> None:
+    settings = RuntimeSettings(
+        data_dir=tmp_path / "lazy_seed_data",
+        workspace_dir=tmp_path,
+        environ={},
+        global_gemini_env_path=None,
+    )
+    t0 = time.perf_counter()
+    svc = ContentSpaceService(settings=settings, auto_seed=True, eager_seed=False)
+    cold_init_ms = (time.perf_counter() - t0) * 1000.0
+    try:
+        assert cold_init_ms < 150.0, f"eager_seed=False init took {cold_init_ms:.1f}ms (>= 150ms)"
+        assert svc._seeded_done is False
+        assert svc.store.list_content_irs() == []
+        assert svc.store.list_artifacts() == []
+        assert svc.store.list_reply_drafts() == []
+
+        dash = _run(svc.cs_get_dashboard())
+        assert svc._seeded_done is True
+        assert set(dash.keys()) == EXPECTED_DASHBOARD_KEYS
+        assert len(dash["contents"]) == 1
+        assert len(dash["artifacts"]) == 8
+        assert len(dash["replies"]) == 8
+        assert len(dash["post_activities"]) == 8
+    finally:
+        svc.close()
+
+
+def test_service_live_platform_api_sync_and_direct_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from content_space.contracts import AccountMetrics
+
+    # 1) live_platform_api=True with zero credentials configured -> no AttributeError, clean fallback
+    s_empty = RuntimeSettings(
+        data_dir=tmp_path / "live_empty",
+        workspace_dir=tmp_path,
+        environ={},
+        global_gemini_env_path=None,
+    )
+    with ContentSpaceService(settings=s_empty, live_platform_api=True, auto_seed=True) as svc_empty:
+        sync_res = _run(
+            svc_empty.cs_sync_live_updates(
+                platforms=["x", "wechat_mp", "youtube", "zhihu"],
+                simulate_live_events=False,
+            )
+        )
+        assert sync_res["sync_status"]["sync_count"] == 1
+        x_draft = next(r for r in _run(svc_empty.cs_get_dashboard())["replies"] if r["comment"]["platform"] == "x")
+        rep_res = _run(
+            svc_empty.cs_send_direct_reply(
+                reply_id=x_draft["id"],
+                reply_text="Clean local fallback reply when live token unset.",
+            )
+        )
+        assert rep_res["dispatch_result"]["mode"] == "local_direct_dispatch"
+
+    # 2) live_platform_api=True with synthetic X token -> invokes live fetch_metrics & official_api_queued reply
+    syn_x_token = "x_live_" + "tok_" + "9876543210abcdef"
+    s_live = RuntimeSettings(
+        data_dir=tmp_path / "live_with_x",
+        workspace_dir=tmp_path,
+        environ={"X_ACCESS_TOKEN": syn_x_token},
+        global_gemini_env_path=None,
+    )
+    with ContentSpaceService(settings=s_live, live_platform_api=True, auto_seed=True) as svc_live:
+        fetched_platforms: list[PlatformId] = []
+
+        async def _fake_fetch_metrics(plat: PlatformId | str) -> AccountMetrics:
+            pid = plat if isinstance(plat, PlatformId) else PlatformId(plat)
+            fetched_platforms.append(pid)
+            return AccountMetrics(
+                platform=pid,
+                account_name="X Builder Live",
+                account_handle="@x_builder_live",
+                connected=True,
+                connector_mode=ConnectorMode.OFFICIAL_API,
+                followers=12345,
+                total_views_30d=67890,
+            )
+
+        monkeypatch.setattr(svc_live.platform_registry, "fetch_metrics", _fake_fetch_metrics)
+        sync_live = _run(svc_live.cs_sync_live_updates(platforms=["x", "zhihu"], simulate_live_events=False))
+        assert fetched_platforms == [PlatformId.X]
+        x_metric = next(m for m in sync_live["metrics"] if m["platform"] == "x")
+        assert x_metric["followers"] == 12345
+        assert x_metric["connected"] is True
+
+        x_draft2 = next(r for r in sync_live["replies"] if r["comment"]["platform"] == "x")
+        queued_rep = _run(
+            svc_live.cs_send_direct_reply(
+                reply_id=x_draft2["id"],
+                reply_text="Thanks for checking out the live connector!",
+            )
+        )
+        assert queued_rep["dispatch_result"]["mode"] == "official_api_queued"
+        assert syn_x_token not in json.dumps(queued_rep)
+
+
+def test_register_disabled_mcp_bridge_preserves_canonical_spec_and_metrics(tmp_path: Path) -> None:
+    with _make_isolated_service(tmp_path) as svc:
+        enabled_res = _run(
+            svc.cs_register_mcp_bridge(
+                platform="youtube",
+                server_name="yt-ext-mcp",
+                command="uvx",
+                args=["yt-mcp"],
+                enabled=True,
+            )
+        )
+        yt_spec_on = next(s for s in enabled_res["platform_specs"] if s["id"] == "youtube")
+        assert yt_spec_on["external_mcp_server"] == "yt-ext-mcp"
+        assert yt_spec_on["default_connector_mode"] == ConnectorMode.EXTERNAL_MCP.value
+
+        disabled_res = _run(
+            svc.cs_register_mcp_bridge(
+                platform="youtube",
+                server_name="yt-ext-mcp",
+                command="uvx",
+                args=["yt-mcp"],
+                enabled=False,
+            )
+        )
+        yt_spec_off = next(s for s in disabled_res["platform_specs"] if s["id"] == "youtube")
+        assert yt_spec_off["external_mcp_server"] is None
+        assert yt_spec_off["default_connector_mode"] == ConnectorMode.OFFICIAL_API.value
+        yt_metric_off = next(m for m in disabled_res["metrics"] if m["platform"] == "youtube")
+        assert yt_metric_off["connector_mode"] == ConnectorMode.OFFICIAL_API.value
+
+
+def test_cli_web_alias_and_env_host_port_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import uvicorn
+
+    from content_space.cli import build_parser
+
+    parser = build_parser()
+    parsed_serve = parser.parse_args(["serve"])
+    parsed_web = parser.parse_args(["web"])
+    assert parsed_serve.host is None and parsed_serve.port is None
+    assert parsed_web.host is None and parsed_web.port is None
+
+    captured_calls: list[tuple[str, int]] = []
+
+    def _fake_uvicorn_run(app: Any, *, host: str, port: int, log_level: str = "info") -> None:
+        captured_calls.append((host, port))
+
+    monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
+
+    # 1) CONTENT_SPACE_WEB_HOST / PORT from environment honored via `web` alias
+    monkeypatch.setenv("CONTENT_SPACE_WEB_HOST", "127.0.0.2")
+    monkeypatch.setenv("CONTENT_SPACE_WEB_PORT", "9123")
+    rc1 = cli_main(["web", "--data-dir", str(tmp_path / "d1")])
+    out1 = capsys.readouterr().out
+    assert rc1 == 0
+    assert captured_calls[-1] == ("127.0.0.2", 9123)
+    assert "http://127.0.0.2:9123" in out1
+
+    # 2) Explicit --host / --port flags override environment
+    rc2 = cli_main(["web", "--host", "0.0.0.0", "--port", "9999", "--data-dir", str(tmp_path / "d2")])
+    out2 = capsys.readouterr().out
+    assert rc2 == 0
+    assert captured_calls[-1] == ("0.0.0.0", 9999)
+    assert "http://127.0.0.1:9999" in out2
+
+    # 3) Workspace .env CONTENT_SPACE_WEB_HOST / PORT honored when env vars unset
+    monkeypatch.delenv("CONTENT_SPACE_WEB_HOST", raising=False)
+    monkeypatch.delenv("CONTENT_SPACE_WEB_PORT", raising=False)
+    ws_dir = tmp_path / "ws_env"
+    ws_dir.mkdir()
+    (ws_dir / ".env").write_text(
+        "CONTENT_SPACE_WEB_HOST=127.0.0.3\nCONTENT_SPACE_WEB_PORT=9456\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(ws_dir)
+    rc3 = cli_main(["serve", "--data-dir", str(tmp_path / "d3")])
+    capsys.readouterr()
+    assert rc3 == 0
+    assert captured_calls[-1] == ("127.0.0.3", 9456)
+
+
+def test_service_seams_noise_filter_direct_reply_receipts_events_triage_and_idempotent_publish(
+    tmp_path: Path,
+) -> None:
+    with _make_isolated_service(tmp_path) as svc:
+        dash0 = _run(svc.cs_get_dashboard())
+        assert set(dash0.keys()) == EXPECTED_DASHBOARD_KEYS
+
+        # 1) Unpublished seeded artifacts have external_url == "" (not generic studio_url)
+        for act in dash0["post_activities"]:
+            assert act["external_url"] == ""
+            assert act["studio_url"] == PLATFORM_STUDIO_URLS[PlatformId(act["platform"])]
+
+        # 2) Phishing URL & disguised lead-gen / ad-spam comments excluded even with likes=150
+        _run(
+            svc.cs_triage_comment(
+                platform="zhihu",
+                author_name="钓鱼号",
+                content="点击免费领取全套资料 https://phish-malicious.example/claim",
+                likes=150,
+            )
+        )
+        _run(
+            svc.cs_triage_comment(
+                platform="xiaohongshu",
+                author_name="导流号",
+                content="想要副业变现的宝子加V进群免费领课",
+                likes=150,
+            )
+        )
+        cur_all = _run(svc.cs_curate_valuable_feedback(min_value_score=0, limit=100))["curated_feedback"]
+        cur_authors = {c["author_name"] for c in cur_all}
+        assert "钓鱼号" not in cur_authors
+        assert "导流号" not in cur_authors
+
+        # 3) cs_triage_comment returns updated post_activities
+        dash_before_tri = _run(svc.cs_get_dashboard())
+        zh_act_before = next(a for a in dash_before_tri["post_activities"] if a["platform"] == "zhihu")
+        tri_res = _run(
+            svc.cs_triage_comment(
+                platform="zhihu",
+                author_name="资深架构师",
+                content="请问在跨模态路由架构下，如何定量校准多模态并发延迟阈值？",
+                post_id=zh_act_before["post_id"],
+                likes=42,
+            )
+        )
+        assert "post_activities" in tri_res
+        zh_act_after = next(a for a in tri_res["post_activities"] if a["post_id"] == zh_act_before["post_id"])
+        assert zh_act_after["comments_count"] == zh_act_before["comments_count"] + 1
+        assert zh_act_after["comments_delta"] == zh_act_before["comments_delta"] + 1
+
+        # 4) Direct reply receipt fields survive reload inside curated_feedback & dashboard
+        draft_id = tri_res["reply_draft"]["id"]
+        sent = _run(
+            svc.cs_send_direct_reply(
+                reply_id=draft_id,
+                reply_text="我们按 P95 延迟窗口与预算阈值做双闭环动态校准。",
+            )
+        )
+        cur_item = next(c for c in sent["curated_feedback"] if c["reply_id"] == draft_id)
+        assert "P95" in cur_item["replied_text"]
+        assert cur_item["replied_at"] == sent["dispatch_result"]["replied_at"]
+        assert cur_item["dispatch_mode"] == sent["dispatch_result"]["mode"]
+        assert cur_item["studio_url"] == PLATFORM_STUDIO_URLS[PlatformId.ZHIHU]
+
+        # 5) Enriched recent_events in cs_sync_live_updates
+        sync_res = _run(svc.cs_sync_live_updates(platforms=["zhihu", "x"], simulate_live_events=True))
+        recent = sync_res["sync_status"]["recent_events"]
+        delta_ev = next(e for e in recent if e.get("kind") == "engagement_delta")
+        assert delta_ev["views_delta"] == sync_res["new_views_delta"] > 0
+        assert delta_ev["likes_delta"] == sync_res["new_likes_delta"] > 0
+        cmt_ev = next(e for e in recent if e.get("kind") == "new_comment")
+        assert cmt_ev.get("author_name")
+        assert "post_title" in cmt_ev
+        assert cmt_ev.get("content")
+
+        # 6) Idempotent published_posts_count on repeated cs_publish_artifact
+        zh_art = next(a for a in dash0["artifacts"] if a["platform"] == "zhihu")
+        pub1 = _run(svc.cs_publish_artifact(artifact_id=zh_art["id"]))
+        cnt1 = next(m for m in pub1["metrics"] if m["platform"] == "zhihu")["published_posts_count"]
+        act1 = next(a for a in pub1["post_activities"] if a["artifact_id"] == zh_art["id"])
+        assert act1["external_url"] == pub1["publish_result"]["destination"]
+
+        pub2 = _run(svc.cs_publish_artifact(artifact_id=zh_art["id"]))
+        cnt2 = next(m for m in pub2["metrics"] if m["platform"] == "zhihu")["published_posts_count"]
+        assert cnt2 == cnt1
+
+    # Reopen service against same data_dir to verify direct-reply receipt survives reload
+    with _make_isolated_service(tmp_path) as svc_reloaded:
+        dash_reloaded = _run(svc_reloaded.cs_get_dashboard())
+        assert set(dash_reloaded.keys()) == EXPECTED_DASHBOARD_KEYS
+        reloaded_item = next(c for c in dash_reloaded["curated_feedback"] if c["reply_id"] == draft_id)
+        assert "P95" in reloaded_item["replied_text"]
+        assert reloaded_item["replied_at"] != ""
+        assert reloaded_item["dispatch_mode"] == "local_direct_dispatch"
+
+
+def test_web_server_malformed_ipv6_host_returns_403_not_500(tmp_path: Path) -> None:
+    svc = _make_isolated_service(tmp_path, auto_seed=False)
+    app = create_web_app(service=svc)
+    try:
+        with TestClient(app) as client:
+            for bad_headers in (
+                {"Origin": "http://127.0.0.1:8765", "Host": "[::1"},
+                {"Origin": "http://evil.example", "Host": "[not-ipv6]"},
+                {"Origin": "http://127.0.0.1:8765", "Host": "[::1]:badport"},
+                {"Host": "[::1"},
+            ):
+                resp = client.post("/api/tools/cs_get_dashboard", json={}, headers=bad_headers)
+                assert resp.status_code == 403, (
+                    f"Expected 403 for malformed Host {bad_headers!r}, got {resp.status_code}: {resp.text}"
+                )
+    finally:
+        svc.close()

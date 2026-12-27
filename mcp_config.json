@@ -4,6 +4,7 @@
       "command": "uv",
       "args": [
         "run",
+        "--quiet",
         "--directory",
         "${PLUGIN_ROOT}",
         "content-space-mcp",
@@ -13,7 +14,8 @@
       "env": {
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
-        "UV_NO_PROGRESS": "1"
+        "UV_NO_PROGRESS": "1",
+        "NO_COLOR": "1"
       }
     }
   }

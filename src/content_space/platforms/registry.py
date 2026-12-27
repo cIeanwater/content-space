@@ -71,10 +71,9 @@ class PlatformRegistry:
         platform_id = platform if isinstance(platform, PlatformId) else PlatformId(platform)
         spec = get_platform_spec(platform_id)
         bridge = self.mcp_bridges.get_bridge(platform_id)
-        if bridge is not None:
+        if bridge is not None and bridge.enabled:
             spec.external_mcp_server = bridge.server_name
-            if bridge.enabled:
-                spec.default_connector_mode = ConnectorMode.EXTERNAL_MCP
+            spec.default_connector_mode = ConnectorMode.EXTERNAL_MCP
         return spec
 
     def list_specs(self) -> list[PlatformSpec]:

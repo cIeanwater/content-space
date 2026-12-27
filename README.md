@@ -185,7 +185,7 @@ mkdir -p ~/.gemini/config/plugins
 ln -sfn "$(pwd)" ~/.gemini/config/plugins/content-space
 ```
 
-> **macOS GUI `PATH` Tip**: If Antigravity is launched from Finder/Dock and `uv` was installed into `~/.local/bin/uv` or `/opt/homebrew/bin/uv` outside the macOS GUI `PATH`, symlink `uv` once into `/usr/local/bin` (`sudo ln -sf "$(command -v uv)" /usr/local/bin/uv`) so desktop MCP servers always locate `uv`.
+> **macOS GUI `PATH` Tip**: If Antigravity is launched from Finder/Dock and `uv` was installed into `~/.local/bin/uv` or `/opt/homebrew/bin/uv` outside the macOS GUI `PATH`, symlink `uv` once into `/usr/local/bin` (`sudo mkdir -p /usr/local/bin && sudo ln -sf "$(command -v uv)" /usr/local/bin/uv`) so desktop MCP servers always locate `uv`.
 
 #### Windows (`PowerShell`)
 
