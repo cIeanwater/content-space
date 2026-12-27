@@ -1,0 +1,1573 @@
+"""Comprehensive E2E & Adversarial test suite for Content Space service, Web, MCP stdio, and CLI layers."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+from fastapi.testclient import TestClient
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+import pytest
+
+from content_space.cli import main as cli_main
+from content_space.contracts import (
+    AutonomyLevel,
+    ConnectorMode,
+    Modality,
+    PlatformId,
+    VideoTier,
+)
+from content_space.core import RuntimeSettings
+from content_space.mcp_server import (
+    MAX_MCP_RESULT_BYTES,
+    PANE_META,
+    _build_bounded_tool_result,
+    _measure_result_bytes,
+)
+from content_space.platforms import PLATFORM_STUDIO_URLS
+from content_space.service import ContentSpaceService, UnknownToolError
+from content_space.ui import APP_MIME_TYPE, APP_RESOURCE_URI
+from content_space.web_server import create_web_app
+
+SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
+
+EXPECTED_13_TOOLS: tuple[str, ...] = (
+    "cs_get_dashboard",
+    "cs_estimate_cost",
+    "cs_adapt_content",
+    "cs_publish_artifact",
+    "cs_triage_comment",
+    "cs_decide_reply",
+    "cs_update_persona",
+    "cs_update_routes",
+    "cs_register_mcp_bridge",
+    "cs_sync_live_updates",
+    "cs_curate_valuable_feedback",
+    "cs_send_direct_reply",
+    "cs_get_platform_feed",
+)
+
+EXPECTED_DASHBOARD_KEYS: set[str] = {
+    "contents",
+    "artifacts",
+    "metrics",
+    "replies",
+    "personas",
+    "routes",
+    "platform_specs",
+    "bridges",
+    "provider_status",
+    "budget_threshold_usd",
+    "sync_status",
+    "post_activities",
+    "curated_feedback",
+}
+
+EXPECTED_ACTIVITY_FIELDS: set[str] = {
+    "post_id",
+    "artifact_id",
+    "content_id",
+    "platform",
+    "title",
+    "publish_status",
+    "views",
+    "likes",
+    "favorites",
+    "comments_count",
+    "shares",
+    "views_delta",
+    "likes_delta",
+    "comments_delta",
+    "external_url",
+    "studio_url",
+    "updated_at",
+}
+
+VALID_VALUE_CATEGORIES: set[str] = {
+    "商务与合作线索",
+    "纠错与风险预警",
+    "深度技术提问",
+    "产品与内容建议",
+    "高赞优质共鸣",
+}
+
+SYNTHETIC_FAKE_GEMINI_KEY = "AIzaSyFakeTestSecretKey1234567890"
+
+
+def _make_isolated_service(
+    tmp_path: Path,
+    *,
+    environ: dict[str, str] | None = None,
+    auto_seed: bool = True,
+    data_subdir: str = "data",
+) -> ContentSpaceService:
+    settings = RuntimeSettings(
+        data_dir=tmp_path / data_subdir,
+        workspace_dir=tmp_path,
+        environ=dict(environ or {}),
+        global_gemini_env_path=None,
+    )
+    return ContentSpaceService(settings=settings, live_platform_api=False, auto_seed=auto_seed)
+
+
+def _run(coro: Any) -> Any:
+    return asyncio.run(coro)
+
+
+def _minimal_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Construct a minimal clean environment for stdio MCP subprocesses (no host API keys)."""
+    keep_keys = (
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "HOME",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "LANG",
+        "LC_ALL",
+    )
+    env: dict[str, str] = {}
+    for k in keep_keys:
+        val = os.environ.get(k)
+        if val is not None:
+            env[k] = val
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{SRC_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(SRC_ROOT)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _write_sample_png_bytes() -> bytes:
+    return base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+
+
+def _write_sample_wav_bytes() -> bytes:
+    return (
+        b"RIFF$\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
+        b"\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+    )
+
+
+# =====================================================================
+# 1. Idempotent First-Run Seeding & Service Lifecycle
+# =====================================================================
+
+
+def test_first_run_seeding_assets_and_idempotency(tmp_path: Path) -> None:
+    svc = _make_isolated_service(tmp_path, auto_seed=False)
+    try:
+        t0 = time.monotonic()
+        svc.ensure_seeded()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 30.0, f"ensure_seeded() took too long: {elapsed:.2f}s"
+
+        dash = _run(svc.cs_get_dashboard())
+        assert set(dash.keys()) == EXPECTED_DASHBOARD_KEYS
+        assert len(dash["contents"]) == 1
+        assert len(dash["artifacts"]) == 8
+        assert len(dash["replies"]) == 8
+        assert len(dash["post_activities"]) == 8
+        assert len(dash["metrics"]) == 8
+
+        all_plat_ids = {p.value for p in PlatformId}
+        arts_by_plat = {a["platform"]: a for a in dash["artifacts"]}
+        assert set(arts_by_plat.keys()) == all_plat_ids
+
+        for art in dash["artifacts"]:
+            assert art["validation_passed"] is True, f"{art['platform']} failed validation: {art['validation_warnings']}"
+
+        # Xiaohongshu: 3:4 visual cards with preview_data_url
+        xhs = arts_by_plat["xiaohongshu"]
+        assert xhs["modality"] == Modality.VISUAL_CARDS.value
+        xhs_images = [a for a in xhs["assets"] if a["kind"] == "image"]
+        assert len(xhs_images) >= 1
+        for img in xhs_images:
+            assert img["width"] and img["height"]
+            assert abs((img["width"] / img["height"]) - (3.0 / 4.0)) < 0.05
+            preview = img["metadata"].get("preview_data_url", "")
+            assert isinstance(preview, str) and preview.startswith("data:image/"), (
+                f"Missing preview_data_url on XHS card {img['id']}"
+            )
+            assert Path(img["path"]).is_file()
+
+        # WeChat MP: rich HTML
+        wechat = arts_by_plat["wechat_mp"]
+        assert wechat["modality"] == Modality.RICH_HTML.value
+        assert wechat["rendered_html"] and "<" in wechat["rendered_html"] and ">" in wechat["rendered_html"]
+
+        # X: numbered thread items
+        x_art = arts_by_plat["x"]
+        assert x_art["modality"] == Modality.MICRO_POST_THREAD.value
+        assert isinstance(x_art["thread_items"], list) and len(x_art["thread_items"]) >= 2
+
+        # Xiaoyuzhou: WAV audio + 00:00 Show Notes
+        xyz = arts_by_plat["xiaoyuzhou"]
+        assert xyz["modality"] == Modality.AUDIO_PODCAST.value
+        assert "00:00" in xyz["show_notes"]
+        wav_assets = [a for a in xyz["assets"] if a["kind"] == "audio" and str(a["path"]).lower().endswith(".wav")]
+        assert len(wav_assets) >= 1
+        wav_path = Path(wav_assets[0]["path"])
+        assert wav_path.is_file()
+        assert wav_path.read_bytes()[:4] == b"RIFF"
+
+        # post_activities schema completeness
+        act_platforms = set()
+        for act in dash["post_activities"]:
+            assert EXPECTED_ACTIVITY_FIELDS.issubset(act.keys())
+            act_platforms.add(act["platform"])
+            assert act["studio_url"] == PLATFORM_STUDIO_URLS[PlatformId(act["platform"])]
+        assert act_platforms == all_plat_ids
+
+        # AccountMetrics synchronized counts match actual DB state
+        pending_by_plat: dict[str, int] = {p: 0 for p in all_plat_ids}
+        for r in dash["replies"]:
+            if r["status"] == "pending_review":
+                pending_by_plat[r["comment"]["platform"]] += 1
+        for m in dash["metrics"]:
+            assert m["pending_replies_count"] == pending_by_plat[m["platform"]]
+            assert m["published_posts_count"] >= 1
+
+        # Second call (sync) and third call (await inside async coroutine) must be 100% idempotent
+        svc.ensure_seeded()
+
+        async def _await_seed() -> None:
+            await svc.ensure_seeded()
+
+        _run(_await_seed())
+        dash_after = _run(svc.cs_get_dashboard())
+        assert len(dash_after["contents"]) == 1
+        assert len(dash_after["artifacts"]) == 8
+        assert len(dash_after["replies"]) == 8
+        assert len(dash_after["post_activities"]) == 8
+        assert len(dash_after["metrics"]) == 8
+        assert {a["id"] for a in dash_after["artifacts"]} == {a["id"] for a in dash["artifacts"]}
+        assert {r["id"] for r in dash_after["replies"]} == {r["id"] for r in dash["replies"]}
+    finally:
+        svc.close()
+
+    # Reopening a fresh service against the same data_dir must also stay idempotent
+    with _make_isolated_service(tmp_path, auto_seed=True) as svc2:
+        dash_reopened = _run(svc2.cs_get_dashboard())
+        assert len(dash_reopened["contents"]) == 1
+        assert len(dash_reopened["artifacts"]) == 8
+        assert len(dash_reopened["replies"]) == 8
+        assert len(dash_reopened["post_activities"]) == 8
+
+
+# =====================================================================
+# 2. Direct & dispatch_tool Coverage of ALL 13 Tools + Edge Cases
+# =====================================================================
+
+
+def test_tool_names_and_unknown_tool_dispatch(tmp_path: Path) -> None:
+    with _make_isolated_service(tmp_path) as svc:
+        assert svc.TOOL_NAMES == EXPECTED_13_TOOLS
+        with pytest.raises(UnknownToolError):
+            _run(svc.dispatch_tool("cs_does_not_exist", {}))
+        with pytest.raises(UnknownToolError):
+            _run(svc.dispatch_tool("", {}))
+
+        via_alias = _run(svc.dispatch_tool("open_content_space", {}))
+        via_direct = _run(svc.dispatch_tool("cs_get_dashboard", {}))
+        assert set(via_alias.keys()) == EXPECTED_DASHBOARD_KEYS
+        assert set(via_direct.keys()) == EXPECTED_DASHBOARD_KEYS
+
+
+def test_estimate_cost_and_adapt_content_gating(tmp_path: Path) -> None:
+    with _make_isolated_service(tmp_path) as svc:
+        body = "## 测试章节\n\n跨模态内容适配需要严格的预算门控与成本预估。\n\n- 要点 A\n- 要点 B"
+
+        est_l0 = _run(
+            svc.dispatch_tool(
+                "cs_estimate_cost",
+                {
+                    "title": "成本测试 L0",
+                    "raw_text": body,
+                    "target_platforms": ["zhihu", "x"],
+                    "video_tier": VideoTier.L0_SCRIPT_BUNDLE.value,
+                },
+            )
+        )["estimate"]
+        est_l1 = _run(
+            svc.dispatch_tool(
+                "cs_estimate_cost",
+                {
+                    "title": "成本测试 L1",
+                    "raw_text": body,
+                    "target_platforms": ["bilibili", "youtube"],
+                    "video_tier": VideoTier.L1_MOTION_SLIDES.value,
+                },
+            )
+        )["estimate"]
+        est_l2 = _run(
+            svc.dispatch_tool(
+                "cs_estimate_cost",
+                {
+                    "title": "成本测试 L2",
+                    "raw_text": body,
+                    "target_platforms": ["bilibili", "youtube"],
+                    "video_tier": VideoTier.L2_GENERATIVE_AI.value,
+                },
+            )
+        )["estimate"]
+
+        assert est_l0["total_estimated_cost_usd"] >= 0.0
+        assert est_l2["requires_user_approval"] is True
+        assert est_l2["total_estimated_cost_usd"] > est_l1["total_estimated_cost_usd"]
+
+        # 1) L2 without approval is strictly blocked and produces zero artifacts
+        blocked_l2 = _run(
+            svc.dispatch_tool(
+                "cs_adapt_content",
+                {
+                    "title": "未授权 L2 视频",
+                    "raw_text": body,
+                    "target_platforms": ["bilibili"],
+                    "video_tier": VideoTier.L2_GENERATIVE_AI.value,
+                    "approved_high_cost": False,
+                },
+            )
+        )
+        assert blocked_l2["requires_approval"] is True
+        assert blocked_l2["requires_user_approval"] is True
+        assert blocked_l2["artifacts"] == []
+        assert len(_run(svc.cs_get_dashboard())["contents"]) == 1
+
+        # 2) L0 within default budget succeeds immediately and updates post_activities & metrics
+        ok_l0 = _run(
+            svc.dispatch_tool(
+                "cs_adapt_content",
+                {
+                    "title": "低成本双平台测试",
+                    "raw_text": body,
+                    "target_platforms": ["zhihu", "x"],
+                    "tags": ["测试", "ContentIR"],
+                    "video_tier": VideoTier.L0_SCRIPT_BUNDLE.value,
+                    "approved_high_cost": False,
+                },
+            )
+        )
+        assert ok_l0["requires_approval"] is False
+        assert len(ok_l0["artifacts"]) == 2
+        assert {a["platform"] for a in ok_l0["artifacts"]} == {"zhihu", "x"}
+        assert len(ok_l0["post_activities"]) == 10
+        assert len(_run(svc.cs_get_dashboard())["contents"]) == 2
+
+        # 3) Over-budget gating when budget_threshold_usd is set below estimate
+        _run(svc.cs_update_routes(budget_threshold_usd=0.0))
+        est_check = _run(
+            svc.cs_estimate_cost(
+                title="超预算检查",
+                raw_text=body * 4,
+                target_platforms=["zhihu", "xiaohongshu", "bilibili", "youtube"],
+                video_tier=VideoTier.L1_MOTION_SLIDES.value,
+            )
+        )["estimate"]
+        if est_check["total_estimated_cost_usd"] > 0.0:
+            blocked_budget = _run(
+                svc.cs_adapt_content(
+                    title="超预算检查",
+                    raw_text=body * 4,
+                    target_platforms=["zhihu", "xiaohongshu", "bilibili", "youtube"],
+                    video_tier=VideoTier.L1_MOTION_SLIDES.value,
+                    approved_high_cost=False,
+                )
+            )
+            assert blocked_budget["requires_approval"] is True
+            assert blocked_budget["artifacts"] == []
+
+        # 4) Explicit approved_high_cost=True allows L2 adaptation (offline fallback without live API)
+        approved_l2 = _run(
+            svc.cs_adapt_content(
+                title="已授权 L2 测试",
+                raw_text=body,
+                target_platforms=["bilibili"],
+                video_tier=VideoTier.L2_GENERATIVE_AI.value,
+                approved_high_cost=True,
+                allow_live_api=False,
+            )
+        )
+        assert approved_l2["requires_approval"] is False
+        assert len(approved_l2["artifacts"]) == 1
+        assert approved_l2["artifacts"][0]["platform"] == "bilibili"
+
+        # 5) Edge cases: blank title+text or empty target_platforms raise ValueError
+        with pytest.raises(ValueError):
+            _run(svc.cs_adapt_content(title="   ", raw_text="  "))
+        with pytest.raises(ValueError):
+            _run(svc.cs_adapt_content(title="Valid", raw_text="Body", target_platforms=[]))
+
+
+def test_publish_artifact_and_missing_id(tmp_path: Path) -> None:
+    with _make_isolated_service(tmp_path) as svc:
+        dash = _run(svc.cs_get_dashboard())
+        target = next(a for a in dash["artifacts"] if a["platform"] == "zhihu")
+        prev_metric = next(m for m in dash["metrics"] if m["platform"] == "zhihu")
+
+        res = _run(svc.dispatch_tool("cs_publish_artifact", {"artifact_id": target["id"]}))
+        pub = res["publish_result"]
+        assert pub["success"] is True
+        assert pub["artifact_id"] == target["id"]
+        assert pub["platform"] == "zhihu"
+        assert pub["destination"]
+        assert Path(pub["destination"]).exists()
+        assert str(Path(pub["destination"]).resolve()).startswith(str(svc.settings.exports_dir.resolve()))
+
+        updated_art = res["artifact"]
+        assert updated_art["publish_status"] == pub["status"]
+        assert updated_art["external_url_or_path"] == pub["destination"]
+
+        updated_act = next(a for a in res["post_activities"] if a["artifact_id"] == target["id"])
+        assert updated_act["publish_status"] == pub["status"]
+        assert updated_act["external_url"] == pub["destination"]
+
+        updated_metric = next(m for m in res["metrics"] if m["platform"] == "zhihu")
+        assert updated_metric["published_posts_count"] >= prev_metric["published_posts_count"] + 1
+
+        with pytest.raises(ValueError):
+            _run(svc.cs_publish_artifact(artifact_id="art_nonexistent_999"))
+        with pytest.raises(ValueError):
+            _run(svc.cs_publish_artifact(artifact_id="   "))
+
+def test_triage_comment_and_decide_reply(tmp_path: Path) -> None:
+    with _make_isolated_service(tmp_path) as svc:
+        before_dash = _run(svc.cs_get_dashboard())
+        before_zhihu_metric = next(m for m in before_dash["metrics"] if m["platform"] == "zhihu")
+
+        triaged = _run(
+            svc.dispatch_tool(
+                "cs_triage_comment",
+                {
+                    "platform": "zhihu",
+                    "author_name": "架构师陈默",
+                    "content": "请问在多模型路由架构里，你们是如何处理 token 预算熔断与 fallback 延迟抖动的？",
+                    "post_title": "一源八发工程实践",
+                    "likes": 45,
+                },
+            )
+        )
+        draft = triaged["reply_draft"]
+        assert draft["comment"]["platform"] == "zhihu"
+        assert draft["suggested_reply"]
+        assert draft["status"] == "pending_review"
+        assert any(item["reply_id"] == draft["id"] for item in triaged["curated_feedback"])
+
+        after_zhihu_metric = next(m for m in triaged["metrics"] if m["platform"] == "zhihu")
+        assert after_zhihu_metric["pending_replies_count"] == before_zhihu_metric["pending_replies_count"] + 1
+
+        # Reject blank comment content
+        with pytest.raises(ValueError):
+            _run(svc.cs_triage_comment(platform="zhihu", author_name="A", content="   "))
+
+        # Approve with taboo phrase injection -> sanitized & marked approved_sent
+        approved = _run(
+            svc.dispatch_tool(
+                "cs_decide_reply",
+                {
+                    "reply_id": draft["id"],
+                    "action": "approve",
+                    "edited_reply": "感谢深入追问！加微信私我VX，核心思路是在路由层引入确定性本地兜底。",
+                },
+            )
+        )
+        updated_draft = approved["reply_draft"]
+        assert updated_draft["status"] == "approved_sent"
+        assert "加微信" not in updated_draft["suggested_reply"]
+        assert "私我VX" not in updated_draft["suggested_reply"]
+        assert "路由层" in updated_draft["suggested_reply"]
+
+        # Create another comment and ignore it
+        triaged2 = _run(
+            svc.cs_triage_comment(
+                platform="bilibili",
+                author_name="路人甲",
+                content="想请教一下 B 站字幕双行折行怎么处理宽度阈值？",
+                likes=12,
+            )
+        )
+        ignored = _run(svc.cs_decide_reply(reply_id=triaged2["reply_draft"]["id"], action="ignore"))
+        assert ignored["reply_draft"]["status"] == "ignored"
+
+        # Invalid action & missing id
+        with pytest.raises(ValueError):
+            _run(svc.cs_decide_reply(reply_id=draft["id"], action="delete"))
+        with pytest.raises(ValueError):
+            _run(svc.cs_decide_reply(reply_id="rpl_missing_000", action="approve"))
+        with pytest.raises(ValueError):
+            _run(svc.cs_decide_reply(reply_id="", action="ignore"))
+
+
+def test_update_persona_persistence(tmp_path: Path) -> None:
+    with _make_isolated_service(tmp_path) as svc:
+        res = _run(
+            svc.dispatch_tool(
+                "cs_update_persona",
+                {
+                    "platform": "xiaohongshu",
+                    "autonomy_level": AutonomyLevel.MANUAL_ONLY.value,
+                    "style_instructions": "克制、温和、多用短句与编号清单，严禁夸大措辞。",
+                    "auto_reply_whitelist_patterns": ["^谢谢分享$"],
+                    "escalation_keywords": ["版权", "律师函"],
+                },
+            )
+        )
+        updated = res["persona"]
+        assert updated["platform"] == "xiaohongshu"
+        assert updated["autonomy_level"] == "manual_only"
+        assert "严禁夸大措辞" in updated["style_instructions"]
+
+        persona_file = svc.settings.data_dir / "personas.json"
+        assert persona_file.is_file()
+        raw_json = json.loads(persona_file.read_text(encoding="utf-8"))
+        blob = json.dumps(raw_json, ensure_ascii=False)
+        assert "严禁夸大措辞" in blob
+        assert "manual_only" in blob
+
+    with _make_isolated_service(tmp_path) as svc2:
+        dash = _run(svc2.cs_get_dashboard())
+        xhs_persona = next(p for p in dash["personas"] if p["platform"] == "xiaohongshu")
+        assert xhs_persona["autonomy_level"] == "manual_only"
+        assert "严禁夸大措辞" in xhs_persona["style_instructions"]
+
+
+def test_update_routes_all_presets_custom_and_budget_persistence(tmp_path: Path) -> None:
+    presets = (
+        "hydrogen_saver",
+        "ultra_flash_lite",
+        "balanced",
+        "deepseek_saver",
+        "openai_mini",
+        "offline_local",
+    )
+    with _make_isolated_service(tmp_path) as svc:
+        for preset in presets:
+            res = _run(svc.dispatch_tool("cs_update_routes", {"preset_name": preset}))
+            assert len(res["routes"]) >= 1
+            if preset == "offline_local":
+                assert all(r["provider"] == "local_deterministic" for r in res["routes"])
+
+        alias_res = _run(svc.cs_update_routes(preset_name="cost_saver"))
+        assert len(alias_res["routes"]) >= 1
+
+        custom_routes = [
+            {
+                "capability": "deep_rewrite",
+                "platform": "zhihu",
+                "provider": "local_deterministic",
+                "model": "local-zhihu-v1",
+                "fallback_model": None,
+                "temperature": 0.4,
+                "max_cost_usd": 0.05,
+                "notes": "pytest custom route",
+            }
+        ]
+        custom_res = _run(
+            svc.cs_update_routes(routes=custom_routes, budget_threshold_usd=0.42)
+        )
+        assert custom_res["budget_threshold_usd"] == pytest.approx(0.42)
+        assert any(r["model"] == "local-zhihu-v1" and r["platform"] == "zhihu" for r in custom_res["routes"])
+
+        for bad_budget in (-0.1, float("nan"), float("inf")):
+            with pytest.raises(ValueError):
+                _run(svc.cs_update_routes(budget_threshold_usd=bad_budget))
+
+    with _make_isolated_service(tmp_path) as svc2:
+        dash = _run(svc2.cs_get_dashboard())
+        assert dash["budget_threshold_usd"] == pytest.approx(0.42)
+
+
+def test_register_mcp_bridge_and_adversarial_validation(tmp_path: Path) -> None:
+    with _make_isolated_service(tmp_path) as svc:
+        res = _run(
+            svc.dispatch_tool(
+                "cs_register_mcp_bridge",
+                {
+                    "platform": "xiaohongshu",
+                    "server_name": "xhs-community-mcp",
+                    "command": "uvx",
+                    "args": ["--from", "xhs-mcp", "xhs-server"],
+                    "publish_tool_name": "publish_note",
+                    "enabled": True,
+                },
+            )
+        )
+        assert res["bridge"]["server_name"] == "xhs-community-mcp"
+        xhs_spec = next(s for s in res["platform_specs"] if s["id"] == "xiaohongshu")
+        assert xhs_spec["default_connector_mode"] == ConnectorMode.EXTERNAL_MCP.value
+        assert xhs_spec["external_mcp_server"] == "xhs-community-mcp"
+
+        dash = _run(svc.cs_get_dashboard())
+        xhs_metric = next(m for m in dash["metrics"] if m["platform"] == "xiaohongshu")
+        assert xhs_metric["connector_mode"] == ConnectorMode.EXTERNAL_MCP.value
+        assert xhs_metric["connected"] is True
+
+        bad_commands = [
+            "uvx; rm -rf /",
+            "cmd | calc",
+            "python && whoami",
+            "$(echo evil)",
+            "`id`",
+            "foo\nbar",
+            "../evil/bin",
+            "bin\x00evil",
+        ]
+        for bad_cmd in bad_commands:
+            with pytest.raises(ValueError):
+                _run(
+                    svc.cs_register_mcp_bridge(
+                        platform="zhihu",
+                        server_name="bad",
+                        command=bad_cmd,
+                    )
+                )
+
+        with pytest.raises(ValueError):
+            _run(
+                svc.cs_register_mcp_bridge(
+                    platform="zhihu",
+                    server_name="bad-secret-arg",
+                    command="uvx",
+                    args=["--flag", f"API_KEY={SYNTHETIC_FAKE_GEMINI_KEY}"],
+                )
+            )
+        with pytest.raises(ValueError):
+            _run(
+                svc.cs_register_mcp_bridge(
+                    platform="zhihu",
+                    server_name="bad-env-key",
+                    command="uvx",
+                    env_keys=[f"API_KEY={SYNTHETIC_FAKE_GEMINI_KEY}"],
+                )
+            )
+        with pytest.raises(ValueError):
+            _run(
+                svc.cs_register_mcp_bridge(
+                    platform="zhihu",
+                    server_name="   ",
+                    command="uvx",
+                )
+            )
+
+
+def test_sync_live_updates_all_subset_and_no_simulate(tmp_path: Path) -> None:
+    with _make_isolated_service(tmp_path) as svc:
+        before = _run(svc.cs_get_dashboard())
+        before_views = {m["platform"]: m["total_views_30d"] for m in before["metrics"]}
+        before_replies_len = len(before["replies"])
+
+        sync1 = _run(svc.dispatch_tool("cs_sync_live_updates", {"simulate_live_events": True}))
+        assert sync1["sync_status"]["sync_count"] == 1
+        assert sync1["new_views_delta"] > 0
+        assert sync1["new_likes_delta"] > 0
+        assert sync1["new_comments_count"] >= 1
+        assert len(sync1["replies"]) == before_replies_len + sync1["new_comments_count"]
+        assert len(sync1["sync_status"]["recent_events"]) >= 2
+
+        after_views = {m["platform"]: m["total_views_30d"] for m in sync1["metrics"]}
+        for p in PlatformId:
+            assert after_views[p.value] > before_views[p.value]
+
+        prev_views_2 = dict(after_views)
+        sync2 = _run(
+            svc.cs_sync_live_updates(platforms=["zhihu", "x"], simulate_live_events=True)
+        )
+        assert sync2["sync_status"]["sync_count"] == 2
+        assert sync2["sync_status"]["synced_platforms"] == ["zhihu", "x"]
+        views_2 = {m["platform"]: m["total_views_30d"] for m in sync2["metrics"]}
+        assert views_2["zhihu"] > prev_views_2["zhihu"]
+        assert views_2["x"] > prev_views_2["x"]
+        assert views_2["bilibili"] == prev_views_2["bilibili"]
+        assert views_2["youtube"] == prev_views_2["youtube"]
+
+        replies_before_3 = len(sync2["replies"])
+        sync3 = _run(svc.cs_sync_live_updates(simulate_live_events=False))
+        assert sync3["sync_status"]["sync_count"] == 3
+        assert sync3["new_views_delta"] == 0
+        assert sync3["new_likes_delta"] == 0
+        assert sync3["new_comments_count"] == 0
+        assert len(sync3["replies"]) == replies_before_3
+
+
+def test_curate_valuable_feedback_filtering_scoring_and_ordering(tmp_path: Path) -> None:
+    with _make_isolated_service(tmp_path) as svc:
+        noise_inputs = [
+            ("zhihu", "水军1", "赞", 2),
+            ("xiaohongshu", "路人2", "666", 1),
+            ("bilibili", "打卡3", "沙发", 3),
+            ("x", "Bot4", "nice!", 0),
+        ]
+        for plat, author, text, likes in noise_inputs:
+            _run(svc.cs_triage_comment(platform=plat, author_name=author, content=text, likes=likes))
+
+        valuable_inputs = [
+            (
+                "zhihu",
+                "高赞共鸣读者",
+                "读完最有共鸣的一句话就是把机械排版交给确定性流水线，把审美判断留给创作者，这段话反复看了三遍！",
+                85,
+            ),
+            (
+                "bilibili",
+                "后端老哥",
+                "请问你们的多模型路由在并发请求高时，是如何做限流和延迟降级 fallback 的？",
+                32,
+            ),
+            (
+                "xiaohongshu",
+                "内容策划Mia",
+                "建议下一期出一个 9:16 竖屏封面字体层级与留白间距的实操对照清单，特别想看！",
+                28,
+            ),
+            (
+                "wechat_mp",
+                "技术周刊主编",
+                "老师您好，我们想申请开白转载并探讨下季度的品牌合作与专栏约稿，请问近期有档期吗？",
+                40,
+            ),
+            (
+                "csdn",
+                "win_dev",
+                "报告一个报错 bug：Windows 控制台跑脚本时遇到 UnicodeDecodeError 乱码异常，文档建议勘误一下。",
+                21,
+            ),
+        ]
+        for plat, author, text, likes in valuable_inputs:
+            _run(svc.cs_triage_comment(platform=plat, author_name=author, content=text, likes=likes))
+
+        curated_res = _run(
+            svc.dispatch_tool("cs_curate_valuable_feedback", {"min_value_score": 55, "limit": 50})
+        )
+        items = curated_res["curated_feedback"]
+        summary = curated_res["summary"]
+
+        assert summary["total_scanned"] >= len(noise_inputs) + len(valuable_inputs)
+        assert summary["filtered_noise_count"] >= len(noise_inputs)
+
+        contents = {it["content"] for it in items}
+        for _, _, noise_text, _ in noise_inputs:
+            assert noise_text not in contents, f"Noise comment leaked into curated feedback: {noise_text!r}"
+
+        found_categories = set()
+        for it in items:
+            assert 0 <= it["value_score"] <= 100
+            assert it["value_score"] >= 55
+            assert it["value_category"] in VALID_VALUE_CATEGORIES
+            assert isinstance(it["why_valuable"], str) and len(it["why_valuable"]) >= 8
+            found_categories.add(it["value_category"])
+
+        assert VALID_VALUE_CATEGORIES.issubset(found_categories), f"Missing categories: {VALID_VALUE_CATEGORIES - found_categories}"
+
+        sort_keys = [
+            (1 if it["status"] == "pending_review" else 0, int(it["value_score"]), int(it["likes"]))
+            for it in items
+        ]
+        assert sort_keys == sorted(sort_keys, reverse=True)
+
+        zhihu_only = _run(svc.cs_curate_valuable_feedback(platform="zhihu", min_value_score=55, limit=2))
+        assert len(zhihu_only["curated_feedback"]) <= 2
+        assert all(it["platform"] == "zhihu" for it in zhihu_only["curated_feedback"])
+
+
+def test_send_direct_reply_by_reply_id_comment_id_and_sanitization(tmp_path: Path) -> None:
+    with _make_isolated_service(tmp_path) as svc:
+        t1 = _run(
+            svc.cs_triage_comment(
+                platform="xiaohongshu",
+                author_name="设计阿梨",
+                content="请问图卡标题字号一般设为多少比较清晰呀？",
+                likes=19,
+            )
+        )["reply_draft"]
+
+        sent1 = _run(
+            svc.dispatch_tool(
+                "cs_send_direct_reply",
+                {
+                    "reply_id": t1["id"],
+                    "reply_text": "标题建议 64px 加粗，加微信 私我VX 我发你 https://spam.example.com",
+                    "platform": "xiaohongshu",
+                },
+            )
+        )
+        assert sent1["dispatch_result"]["success"] is True
+        assert sent1["dispatch_result"]["studio_url"] == PLATFORM_STUDIO_URLS[PlatformId.XIAOHONGSHU]
+        assert sent1["reply_draft"]["status"] == "approved_sent"
+        final_text1 = sent1["reply_draft"]["suggested_reply"]
+        assert "加微信" not in final_text1
+        assert "私我VX" not in final_text1
+        assert "https://spam.example.com" not in final_text1
+        assert "64px" in final_text1
+
+        t2 = _run(
+            svc.cs_triage_comment(
+                platform="zhihu",
+                author_name="知友K",
+                content="请教一下关于 Content IR 的扩展性怎么设计？",
+                likes=25,
+            )
+        )["reply_draft"]
+        sent2 = _run(
+            svc.cs_send_direct_reply(
+                comment_id=t2["comment"]["id"],
+                reply_text="核心是把平台无关语义块与渲染器解耦，后续新增平台只需挂接新适配器。",
+            )
+        )
+        assert sent2["dispatch_result"]["success"] is True
+        assert sent2["dispatch_result"]["studio_url"] == PLATFORM_STUDIO_URLS[PlatformId.ZHIHU]
+        assert sent2["reply_draft"]["status"] == "approved_sent"
+
+        history = svc.store.get_setting("direct_reply_history", [])
+        assert len(history) == 2
+        assert history[0]["comment_id"] == t2["comment"]["id"]
+        assert history[1]["reply_id"] == t1["id"]
+
+        with pytest.raises(ValueError):
+            _run(svc.cs_send_direct_reply(reply_id=t1["id"], reply_text="   "))
+        with pytest.raises(ValueError):
+            _run(svc.cs_send_direct_reply(reply_id=t1["id"], reply_text="加微信 私我VX"))
+        with pytest.raises(ValueError):
+            _run(svc.cs_send_direct_reply(reply_text="hello"))
+        with pytest.raises(ValueError):
+            _run(svc.cs_send_direct_reply(reply_id="rpl_unknown_999", reply_text="hello"))
+        with pytest.raises(ValueError):
+            _run(
+                svc.cs_send_direct_reply(
+                    reply_id=t2["id"],
+                    platform="bilibili",
+                    reply_text="跨平台不匹配测试",
+                )
+            )
+
+
+def test_get_platform_feed_single_and_all(tmp_path: Path) -> None:
+    with _make_isolated_service(tmp_path) as svc:
+        xhs_feed = _run(svc.dispatch_tool("cs_get_platform_feed", {"platform": "xiaohongshu"}))
+        assert xhs_feed["platform"] == "xiaohongshu"
+        assert len(xhs_feed["metrics"]) == 1
+        assert xhs_feed["metrics"][0]["platform"] == "xiaohongshu"
+        assert len(xhs_feed["artifacts"]) >= 1
+        assert all(a["platform"] == "xiaohongshu" for a in xhs_feed["artifacts"])
+        assert all(a["platform"] == "xiaohongshu" for a in xhs_feed["post_activities"])
+        assert all(r["comment"]["platform"] == "xiaohongshu" for r in xhs_feed["replies"])
+        assert all(c["platform"] == "xiaohongshu" for c in xhs_feed["curated_feedback"])
+
+        all_feed = _run(svc.dispatch_tool("cs_get_platform_feed", {"platform": None}))
+        assert all_feed["platform"] is None
+        assert len(all_feed["metrics"]) == 8
+        assert len(all_feed["artifacts"]) == 8
+        assert len(all_feed["post_activities"]) == 8
+
+# =====================================================================
+# 3. FastAPI Standalone Web Server (TestClient)
+# =====================================================================
+
+
+def test_web_server_endpoints_all_13_tools_and_redaction(tmp_path: Path) -> None:
+    svc = _make_isolated_service(
+        tmp_path,
+        environ={"GEMINI_API_KEY": SYNTHETIC_FAKE_GEMINI_KEY},
+        auto_seed=True,
+    )
+    app = create_web_app(service=svc)
+    try:
+        with TestClient(app) as client:
+            r_home = client.get("/")
+            assert r_home.status_code == 200
+            assert "text/html" in r_home.headers["content-type"]
+            assert "Content Space" in r_home.text
+            assert SYNTHETIC_FAKE_GEMINI_KEY not in r_home.text
+
+            r_health = client.get("/api/health")
+            assert r_health.status_code == 200
+            health = r_health.json()
+            assert health["status"] == "ok"
+            assert "version" in health and "platform" in health
+
+            r_boot = client.get("/api/bootstrap")
+            assert r_boot.status_code == 200
+            boot = r_boot.json()
+            assert set(boot.keys()) == EXPECTED_DASHBOARD_KEYS
+            assert SYNTHETIC_FAKE_GEMINI_KEY not in r_boot.text
+
+            art_id = boot["artifacts"][0]["id"]
+            r_dash = client.post("/api/tools/cs_get_dashboard", json={})
+            assert r_dash.status_code == 200
+
+            r_est = client.post(
+                "/api/tools/cs_estimate_cost",
+                json={"title": "Web 预估", "raw_text": "正文", "target_platforms": ["zhihu"], "video_tier": "l0_script_bundle"},
+            )
+            assert r_est.status_code == 200 and "estimate" in r_est.json()
+
+            r_adapt = client.post(
+                "/api/tools/cs_adapt_content",
+                json={"title": "Web 适配", "raw_text": "## 标题\n\n内容测试", "target_platforms": ["x"], "video_tier": "l0_script_bundle"},
+            )
+            assert r_adapt.status_code == 200 and len(r_adapt.json()["artifacts"]) == 1
+
+            r_pub = client.post("/api/tools/cs_publish_artifact", json={"artifact_id": art_id})
+            assert r_pub.status_code == 200 and r_pub.json()["publish_result"]["success"] is True
+
+            r_tri = client.post(
+                "/api/tools/cs_triage_comment",
+                json={"platform": "zhihu", "author_name": "Web访客", "content": "请问如何配置路由阈值？", "likes": 15},
+            )
+            assert r_tri.status_code == 200
+            tri_draft_id = r_tri.json()["reply_draft"]["id"]
+
+            r_dec = client.post(
+                "/api/tools/cs_decide_reply",
+                json={"reply_id": tri_draft_id, "action": "ignore"},
+            )
+            assert r_dec.status_code == 200 and r_dec.json()["reply_draft"]["status"] == "ignored"
+
+            r_tri2 = client.post(
+                "/api/tools/cs_triage_comment",
+                json={"platform": "zhihu", "author_name": "Web访客2", "content": "请教如何实现多模型 fallback？", "likes": 22},
+            )
+            tri2_id = r_tri2.json()["reply_draft"]["id"]
+
+            r_send = client.post(
+                "/api/tools/cs_send_direct_reply",
+                json={"reply_id": tri2_id, "reply_text": "通过 Router 分层降级即可。"},
+            )
+            assert r_send.status_code == 200 and r_send.json()["dispatch_result"]["success"] is True
+
+            r_per = client.post(
+                "/api/tools/cs_update_persona",
+                json={"platform": "csdn", "autonomy_level": "manual_only", "style_instructions": "简洁务实"},
+            )
+            assert r_per.status_code == 200 and r_per.json()["persona"]["autonomy_level"] == "manual_only"
+
+            r_rte = client.post(
+                "/api/tools/cs_update_routes",
+                json={"preset_name": "hydrogen_saver", "budget_threshold_usd": 0.25},
+            )
+            assert r_rte.status_code == 200 and r_rte.json()["budget_threshold_usd"] == pytest.approx(0.25)
+
+            r_brg = client.post(
+                "/api/tools/cs_register_mcp_bridge",
+                json={"platform": "bilibili", "server_name": "bili-mcp", "command": "uvx", "args": ["bili-mcp"]},
+            )
+            assert r_brg.status_code == 200 and r_brg.json()["bridge"]["server_name"] == "bili-mcp"
+
+            r_sync = client.post("/api/tools/cs_sync_live_updates", json={"simulate_live_events": True})
+            assert r_sync.status_code == 200 and r_sync.json()["new_views_delta"] > 0
+
+            r_cur = client.post("/api/tools/cs_curate_valuable_feedback", json={"min_value_score": 55})
+            assert r_cur.status_code == 200 and "curated_feedback" in r_cur.json()
+
+            r_feed = client.post("/api/tools/cs_get_platform_feed", json={"platform": "zhihu"})
+            assert r_feed.status_code == 200 and r_feed.json()["platform"] == "zhihu"
+
+            r_404 = client.post("/api/tools/cs_unknown_tool", json={})
+            assert r_404.status_code == 404
+
+            r_bad_json = client.post(
+                "/api/tools/cs_get_dashboard",
+                content="{not valid json",
+                headers={"Content-Type": "application/json"},
+            )
+            assert r_bad_json.status_code == 400
+
+            r_list_json = client.post("/api/tools/cs_get_dashboard", json=["not", "an", "object"])
+            assert r_list_json.status_code == 400
+
+            r_err_secret = client.post(
+                "/api/tools/cs_publish_artifact",
+                json={"artifact_id": f"missing_{SYNTHETIC_FAKE_GEMINI_KEY}"},
+            )
+            assert r_err_secret.status_code == 400
+            assert SYNTHETIC_FAKE_GEMINI_KEY not in r_err_secret.text
+            assert "[REDACTED" in r_err_secret.text
+
+            r_err_bridge = client.post(
+                "/api/tools/cs_register_mcp_bridge",
+                json={
+                    "platform": "zhihu",
+                    "server_name": "leak-test",
+                    "command": f"bad;echo {SYNTHETIC_FAKE_GEMINI_KEY}",
+                },
+            )
+            assert r_err_bridge.status_code == 400
+            assert SYNTHETIC_FAKE_GEMINI_KEY not in r_err_bridge.text
+            assert "[REDACTED" in r_err_bridge.text
+    finally:
+        svc.close()
+
+
+def test_web_server_media_sandbox_and_traversal_blocking(tmp_path: Path) -> None:
+    svc = _make_isolated_service(tmp_path, auto_seed=True)
+    app = create_web_app(service=svc)
+
+    png_file = svc.settings.media_dir / "sample.png"
+    wav_file = svc.settings.media_dir / "sample.wav"
+    html_file = svc.settings.exports_dir / "preview.html"
+    png_file.write_bytes(_write_sample_png_bytes())
+    wav_file.write_bytes(_write_sample_wav_bytes())
+    html_file.write_text("<!doctype html><html><body>ok</body></html>", encoding="utf-8")
+
+    outside_png = tmp_path / "outside.png"
+    outside_png.write_bytes(_write_sample_png_bytes())
+    parent_env = tmp_path / ".env"
+    parent_env.write_text("FAKE_KEY=should_never_be_served\n", encoding="utf-8")
+    inside_env = svc.settings.data_dir / ".env"
+    inside_env.write_text("FAKE_KEY=should_never_be_served\n", encoding="utf-8")
+    bad_py = svc.settings.media_dir / "script.py"
+    bad_py.write_text("print('hi')\n", encoding="utf-8")
+    bad_exe = svc.settings.media_dir / "tool.exe"
+    bad_exe.write_bytes(b"MZ")
+    _run(svc.cs_update_persona(platform="zhihu", style_instructions="test"))
+    _run(svc.cs_register_mcp_bridge(platform="zhihu", server_name="z", command="uvx"))
+
+    try:
+        with TestClient(app) as client:
+            r_png = client.get("/api/media", params={"path": str(png_file)})
+            assert r_png.status_code == 200
+            assert r_png.headers["content-type"].startswith("image/png")
+            assert r_png.headers.get("x-content-type-options") == "nosniff"
+            assert r_png.content.startswith(b"\x89PNG")
+
+            r_wav = client.get("/api/media", params={"path": str(wav_file)})
+            assert r_wav.status_code == 200
+            assert r_wav.headers["content-type"].startswith("audio/wav")
+            assert r_wav.content[:4] == b"RIFF"
+
+            r_html = client.get("/api/media", params={"path": str(html_file)})
+            assert r_html.status_code == 200
+            assert r_html.headers["content-type"].startswith("text/html")
+            csp = r_html.headers.get("content-security-policy", "")
+            assert "default-src 'none'" in csp
+
+            r_rel = client.get("/api/media", params={"path": "media/sample.png"})
+            assert r_rel.status_code == 200
+
+            r_missing = client.get("/api/media", params={"path": "media/does_not_exist.png"})
+            assert r_missing.status_code == 404
+
+            forbidden_paths = [
+                "../.env",
+                "%2e%2e%2f.env",
+                "%2e%2e/.env",
+                str(outside_png),
+                str(parent_env),
+                str(inside_env),
+                "content_space.db",
+                str(svc.settings.db_path),
+                "content_space.db-wal",
+                "personas.json",
+                "external_mcp_bridges.json",
+                "media/script.py",
+                "media/tool.exe",
+                "media/sample.png\x00.png",
+            ]
+            for bad_path in forbidden_paths:
+                if "%" in bad_path:
+                    resp = client.get(f"/api/media?path={bad_path}")
+                else:
+                    resp = client.get("/api/media", params={"path": bad_path})
+                assert resp.status_code == 403, f"Expected 403 for {bad_path!r}, got {resp.status_code}: {resp.text}"
+    finally:
+        svc.close()
+
+
+# =====================================================================
+# 4. Live MCP Stdio ClientSession E2E & Payload Cap Test
+# =====================================================================
+
+
+def test_mcp_stdio_client_session_e2e(tmp_path: Path) -> None:
+    mcp_data_dir = tmp_path / "mcp_data"
+
+    async def _exercise_stdio() -> None:
+        server_params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "content_space.mcp_server", "--data-dir", str(mcp_data_dir)],
+            env=_minimal_subprocess_env(),
+        )
+        async with stdio_client(server_params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+
+                resources_resp = await session.list_resources()
+                resources_by_uri = {str(r.uri): r for r in resources_resp.resources}
+                assert APP_RESOURCE_URI in resources_by_uri
+                app_res = resources_by_uri[APP_RESOURCE_URI]
+                assert app_res.mime_type == APP_MIME_TYPE
+                assert app_res.meta is not None
+                assert app_res.meta.get("ui", {}).get("prefersBorder") is False
+
+                read_resp = await session.read_resource(APP_RESOURCE_URI)
+                assert len(read_resp.contents) >= 1
+                html_text = read_resp.contents[0].text
+                assert "Content Space" in html_text
+
+                tools_resp = await session.list_tools()
+                tools_by_name = {t.name: t for t in tools_resp.tools}
+                expected_all = {"open_content_space", *EXPECTED_13_TOOLS}
+                assert expected_all.issubset(set(tools_by_name.keys()))
+
+                assert tools_by_name["open_content_space"].meta == PANE_META
+                assert tools_by_name["cs_get_dashboard"].meta == PANE_META
+
+                async def _call_ok(name: str, args: dict[str, Any]) -> dict[str, Any]:
+                    res = await session.call_tool(name, arguments=args)
+                    assert res.is_error is False, f"{name} returned error: {res.content}"
+                    size_bytes = _measure_result_bytes(res)
+                    assert size_bytes < 1_048_576, f"{name} payload exceeded 1 MiB: {size_bytes} bytes"
+                    assert isinstance(res.structured_content, dict), f"{name} missing structured_content"
+                    return res.structured_content
+
+                opened = await _call_ok("open_content_space", {})
+                assert EXPECTED_DASHBOARD_KEYS.issubset(opened.keys())
+
+                dash = await _call_ok("cs_get_dashboard", {})
+                assert len(dash["artifacts"]) == 8
+
+                est = await _call_ok(
+                    "cs_estimate_cost",
+                    {"title": "Stdio 预估", "raw_text": "正文", "target_platforms": ["zhihu"], "video_tier": "l0_script_bundle"},
+                )
+                assert "estimate" in est
+
+                adapted = await _call_ok(
+                    "cs_adapt_content",
+                    {
+                        "title": "Stdio 适配测试",
+                        "raw_text": "## 章节一\n\nMCP stdio 端到端测试正文。",
+                        "target_platforms": ["zhihu", "x"],
+                        "video_tier": "l0_script_bundle",
+                    },
+                )
+                assert len(adapted["artifacts"]) == 2
+                first_art_id = adapted["artifacts"][0]["id"]
+
+                pub = await _call_ok("cs_publish_artifact", {"artifact_id": first_art_id})
+                assert pub["publish_result"]["success"] is True
+
+                tri = await _call_ok(
+                    "cs_triage_comment",
+                    {
+                        "platform": "zhihu",
+                        "author_name": "Stdio读者",
+                        "content": "请问如何压测 stdio MCP 工具返回的字节上限？",
+                        "likes": 28,
+                    },
+                )
+                tri_id = tri["reply_draft"]["id"]
+
+                dec = await _call_ok("cs_decide_reply", {"reply_id": tri_id, "action": "ignore"})
+                assert dec["reply_draft"]["status"] == "ignored"
+
+                tri2 = await _call_ok(
+                    "cs_triage_comment",
+                    {
+                        "platform": "xiaohongshu",
+                        "author_name": "Stdio读者2",
+                        "content": "请问图卡留白比例一般怎么选？",
+                        "likes": 20,
+                    },
+                )
+                sent = await _call_ok(
+                    "cs_send_direct_reply",
+                    {"reply_id": tri2["reply_draft"]["id"], "reply_text": "建议上下留白 80px，主体更清爽。"},
+                )
+                assert sent["dispatch_result"]["success"] is True
+
+                per = await _call_ok(
+                    "cs_update_persona",
+                    {"platform": "zhihu", "autonomy_level": "manual_only"},
+                )
+                assert per["persona"]["autonomy_level"] == "manual_only"
+
+                rte = await _call_ok(
+                    "cs_update_routes",
+                    {"preset_name": "offline_local", "budget_threshold_usd": 0.30},
+                )
+                assert rte["budget_threshold_usd"] == pytest.approx(0.30)
+
+                brg = await _call_ok(
+                    "cs_register_mcp_bridge",
+                    {"platform": "youtube", "server_name": "yt-bridge", "command": "uvx", "args": ["yt-mcp"]},
+                )
+                assert brg["bridge"]["server_name"] == "yt-bridge"
+
+                synced = await _call_ok("cs_sync_live_updates", {"simulate_live_events": True})
+                assert synced["new_views_delta"] > 0
+
+                curated = await _call_ok("cs_curate_valuable_feedback", {"min_value_score": 55})
+                assert "curated_feedback" in curated
+
+                feed = await _call_ok("cs_get_platform_feed", {"platform": "zhihu"})
+                assert feed["platform"] == "zhihu"
+
+                err_res = await session.call_tool(
+                    "cs_publish_artifact",
+                    arguments={"artifact_id": "art_nonexistent_stdio"},
+                )
+                assert err_res.is_error is True
+                assert err_res.structured_content is not None
+                assert err_res.structured_content.get("isError") is True
+
+    _run(_exercise_stdio())
+
+
+def test_build_bounded_tool_result_trims_2_5_mib_payload(tmp_path: Path) -> None:
+    huge_data_url = "data:image/png;base64," + ("A" * 120_000)
+    huge_html = "<div>" + ("x" * 20_000) + "</div>"
+    bloated_payload: dict[str, Any] = {
+        "contents": [
+            {"id": f"ir_{i}", "title": f"IR {i}", "raw_text": "Z" * 25_000}
+            for i in range(15)
+        ],
+        "artifacts": [
+            {
+                "id": f"art_{i}",
+                "platform": "xiaohongshu",
+                "title": f"Artifact {i}",
+                "body_text": "B" * 15_000,
+                "rendered_html": huge_html,
+                "assets": [
+                    {
+                        "id": f"asset_{i}",
+                        "kind": "image",
+                        "path": f"/tmp/card_{i}.png",
+                        "metadata": {"preview_data_url": huge_data_url},
+                    }
+                ],
+            }
+            for i in range(20)
+        ],
+        "replies": [{"id": f"rpl_{i}", "content": "R" * 1000} for i in range(60)],
+    }
+
+    raw_size = len(json.dumps(bloated_payload).encode("utf-8"))
+    assert raw_size > 2_500_000, f"Test fixture not big enough: {raw_size}"
+
+    settings = RuntimeSettings(
+        data_dir=tmp_path / "cap_data",
+        workspace_dir=tmp_path,
+        environ={"GEMINI_API_KEY": SYNTHETIC_FAKE_GEMINI_KEY},
+        global_gemini_env_path=None,
+    )
+
+    result = _build_bounded_tool_result(
+        f"Summary with leaked {SYNTHETIC_FAKE_GEMINI_KEY}",
+        bloated_payload,
+        settings=settings,
+    )
+    bounded_bytes = _measure_result_bytes(result)
+    assert bounded_bytes <= MAX_MCP_RESULT_BYTES
+    assert SYNTHETIC_FAKE_GEMINI_KEY not in result.content[0].text
+    assert "[REDACTED" in result.content[0].text
+    assert isinstance(result.structured_content, dict)
+    assert "artifacts" in result.structured_content
+
+
+# =====================================================================
+# 5. Cross-Platform CLI (content_space.cli.main)
+# =====================================================================
+
+
+def test_cli_doctor_adapt_sync_and_curate(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cli_data = tmp_path / "cli_data"
+
+    rc_doc = cli_main(["doctor", "--data-dir", str(cli_data), "--json"])
+    out_doc = capsys.readouterr().out
+    assert rc_doc == 0
+    report = json.loads(out_doc)
+    assert report["overall_healthy"] is True
+    assert report["sqlite"]["healthy"] is True
+    for key in ("python", "uv", "cjk_font", "ffmpeg", "sqlite", "providers"):
+        assert key in report
+    assert isinstance(report["providers"], dict)
+    assert all(isinstance(v, bool) for v in report["providers"].values())
+    assert "AIza" not in out_doc and "sk-" not in out_doc and "Bearer " not in out_doc
+
+    rc_adapt_txt = cli_main(
+        [
+            "adapt",
+            "--title",
+            "CLI 内联测试",
+            "--text",
+            "## 要点\n\n跨平台 CLI 适配测试正文。",
+            "--platforms",
+            "zhihu,x",
+            "--video-tier",
+            "l0_script_bundle",
+            "--data-dir",
+            str(cli_data),
+            "--json",
+        ]
+    )
+    out_adapt_txt = capsys.readouterr().out
+    assert rc_adapt_txt == 0
+    adapt_txt_json = json.loads(out_adapt_txt)
+    assert adapt_txt_json["requires_approval"] is False
+    assert {a["platform"] for a in adapt_txt_json["artifacts"]} == {"zhihu", "x"}
+
+    src_md = tmp_path / "article.md"
+    src_md.write_text("# 文件输入测试\n\n## 第一节\n\n来自 UTF-8 Markdown 文件的正文。", encoding="utf-8")
+    rc_adapt_file = cli_main(
+        [
+            "adapt",
+            "--title",
+            "CLI 文件测试",
+            "--file",
+            str(src_md),
+            "--platforms",
+            "xiaohongshu",
+            "--video-tier",
+            "l0_script_bundle",
+            "--data-dir",
+            str(cli_data),
+            "--json",
+        ]
+    )
+    out_adapt_file = capsys.readouterr().out
+    assert rc_adapt_file == 0
+    adapt_file_json = json.loads(out_adapt_file)
+    assert len(adapt_file_json["artifacts"]) == 1
+    assert adapt_file_json["artifacts"][0]["platform"] == "xiaohongshu"
+
+    rc_gate = cli_main(
+        [
+            "adapt",
+            "--title",
+            "CLI 门控测试",
+            "--text",
+            "正文",
+            "--platforms",
+            "bilibili",
+            "--video-tier",
+            "l2_generative_ai",
+            "--data-dir",
+            str(cli_data),
+        ]
+    )
+    gate_out = capsys.readouterr().out
+    assert rc_gate == 2
+    assert "APPROVAL REQUIRED" in gate_out
+
+    rc_sync = cli_main(["sync", "--simulate", "--data-dir", str(cli_data), "--json"])
+    out_sync = capsys.readouterr().out
+    assert rc_sync == 0
+    sync_json = json.loads(out_sync)
+    assert sync_json["sync_status"]["sync_count"] >= 1
+    assert sync_json["new_views_delta"] > 0
+    assert sync_json["new_likes_delta"] > 0
+
+    rc_curate = cli_main(["curate", "--min-score", "60", "--data-dir", str(cli_data), "--json"])
+    out_curate = capsys.readouterr().out
+    assert rc_curate == 0
+    curate_json = json.loads(out_curate)
+    assert "curated_feedback" in curate_json and "summary" in curate_json
+    for item in curate_json["curated_feedback"]:
+        assert item["value_score"] >= 60
+        assert item["value_category"] in VALID_VALUE_CATEGORIES
+
+
+# =====================================================================
+# 6. Sub-Swarm Adversarial Hardening Regression Tests
+# =====================================================================
+
+
+def test_web_server_csrf_nan_and_numeric_edge_defenses(tmp_path: Path) -> None:
+    svc = _make_isolated_service(tmp_path, auto_seed=False)
+    app = create_web_app(service=svc)
+    try:
+        with TestClient(app) as client:
+            # 1) Cross-site browser CSRF headers must be blocked with 403
+            r_xsite = client.post(
+                "/api/tools/cs_get_dashboard",
+                json={},
+                headers={"Sec-Fetch-Site": "cross-site"},
+            )
+            assert r_xsite.status_code == 403
+
+            r_evil_origin = client.post(
+                "/api/tools/cs_get_dashboard",
+                json={},
+                headers={"Origin": "https://evil-attacker.example"},
+            )
+            assert r_evil_origin.status_code == 403
+
+            r_null_origin = client.post(
+                "/api/tools/cs_get_dashboard",
+                json={},
+                headers={"Origin": "null"},
+            )
+            assert r_null_origin.status_code == 403
+
+            # Localhost / same-host origins are allowed
+            r_local_origin = client.post(
+                "/api/tools/cs_get_dashboard",
+                json={"tab": "analytics"},
+                headers={"Origin": "http://127.0.0.1:8765"},
+            )
+            assert r_local_origin.status_code == 200
+            assert r_local_origin.json().get("initial_tab") == "analytics"
+
+            # 2) Simple-request text/plain CSRF content-type rejected with 415
+            r_plain = client.post(
+                "/api/tools/cs_get_dashboard",
+                content='{"tab": "inbox"}',
+                headers={"Content-Type": "text/plain"},
+            )
+            assert r_plain.status_code == 415
+
+            # 3) Non-standard NaN / Infinity JSON constants rejected with 400 (never poisoning routes!)
+            r_nan = client.post(
+                "/api/tools/cs_update_routes",
+                content='{"budget_threshold_usd": NaN}',
+                headers={"Content-Type": "application/json"},
+            )
+            assert r_nan.status_code == 400
+
+            # 4) Boolean / Inf numeric confusion rejected cleanly with 400 (not 500!)
+            r_bool_budget = client.post(
+                "/api/tools/cs_update_routes",
+                json={"budget_threshold_usd": True},
+            )
+            assert r_bool_budget.status_code == 400
+
+            r_inf_score = client.post(
+                "/api/tools/cs_curate_valuable_feedback",
+                json={"min_value_score": "inf"},
+            )
+            assert r_inf_score.status_code == 400
+    finally:
+        svc.close()
+
+
+def test_web_server_media_advanced_windows_and_posix_evasions(tmp_path: Path) -> None:
+    svc = _make_isolated_service(tmp_path, auto_seed=False)
+    app = create_web_app(service=svc)
+    sample_png = svc.settings.media_dir / "sample.png"
+    sample_png.write_bytes(_write_sample_png_bytes())
+
+    try:
+        with TestClient(app) as client:
+            evasion_vectors = [
+                r"\\192.0.2.1\share\leak.png",
+                "//192.0.2.1/share/leak.png",
+                r"\\?\C:\Windows\win.ini",
+                "C:sample.png",
+                "C:media/sample.png",
+                "personas.json:stream.png",
+                ".env:stream.png",
+                "media/sample.png::$DATA",
+                r"..\outside.png",
+                "%252e%252e%252f.env",
+                "media/sample.png.",
+                "media/sample.png%20",
+                "media/CON.png",
+                "media/NUL.png",
+            ]
+            for vec in evasion_vectors:
+                if "%" in vec:
+                    resp = client.get(f"/api/media?path={vec}")
+                else:
+                    resp = client.get("/api/media", params={"path": vec})
+                assert resp.status_code == 403, f"Evasion vector {vec!r} returned {resp.status_code} instead of 403"
+    finally:
+        svc.close()
+
+
+def test_mcp_payload_budget_convergence_and_structured_redaction(tmp_path: Path) -> None:
+    settings = RuntimeSettings(
+        data_dir=tmp_path / "tight_cap",
+        workspace_dir=tmp_path,
+        environ={
+            "GEMINI_API_KEY": SYNTHETIC_FAKE_GEMINI_KEY,
+            "WECHAT_MP_APP_SECRET": "wx_super_custom_secret_987654",
+        },
+        global_gemini_env_path=None,
+    )
+    giant_sections = [
+        {
+            "heading": f"Section {i} {SYNTHETIC_FAKE_GEMINI_KEY}",
+            "body_markdown": ("中英混排超长章节内容 " * 5000) + " wx_super_custom_secret_987654",
+            "narration_text": "口播文稿 " * 4000,
+            "key_points": ["要点 " * 400 for _ in range(12)],
+        }
+        for i in range(12)
+    ]
+    huge_cmt = "读者超长评论 " * 30_000
+    payload = {
+        "content_ir": {
+            "id": "ir_huge",
+            "title": "超长 IR 测试",
+            "raw_text": "原文 " * 50_000,
+            "sections": giant_sections,
+        },
+        "reply_draft": {"id": "rpl_1", "comment": {"content": huge_cmt}, "suggested_reply": huge_cmt},
+        "replies": [{"id": "rpl_1", "comment": {"content": huge_cmt}}],
+        "curated_feedback": [{"reply_id": "rpl_1", "content": huge_cmt}],
+    }
+
+    res_std = _build_bounded_tool_result("ok", payload, settings=settings)
+    assert _measure_result_bytes(res_std) <= MAX_MCP_RESULT_BYTES
+    dumped_std = res_std.model_dump_json(by_alias=True)
+    assert SYNTHETIC_FAKE_GEMINI_KEY not in dumped_std
+    assert "wx_super_custom_secret_987654" not in dumped_std
+
+    # Tight Pass-5 convergence budget (8 KiB)
+    res_tight = _build_bounded_tool_result("tight summary " * 50, payload, settings=settings, max_bytes=8192)
+    assert _measure_result_bytes(res_tight) <= 8192
+
+
+def test_cli_adapt_utf8_bom_and_utf16_files(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cli_data = tmp_path / "cli_enc_data"
+    md_content = (
+        "## 第一节：跨平台编码兼容\n\n支持 Windows Notepad UTF-8-BOM 与 PowerShell UTF-16 文件。\n\n"
+        "## 第二节：确定性验证\n\n零乱码结构化解析。\n\n"
+        "## 第三节：工程落地闭环\n\n全平台产物一键校验通过。"
+    )
+
+    bom_file = tmp_path / "utf8_bom.md"
+    bom_file.write_bytes(b"\xef\xbb\xbf" + md_content.encode("utf-8"))
+
+    utf16_file = tmp_path / "powershell_utf16.md"
+    utf16_file.write_bytes(md_content.encode("utf-16"))
+
+    for idx, fpath in enumerate((bom_file, utf16_file), start=1):
+        rc = cli_main(
+            [
+                "adapt",
+                "--title",
+                f"编码测试 {idx}",
+                "--file",
+                str(fpath),
+                "--platforms",
+                "zhihu",
+                "--video-tier",
+                "l0_script_bundle",
+                "--data-dir",
+                str(cli_data),
+                "--json",
+            ]
+        )
+        out = capsys.readouterr().out
+        assert rc == 0
+        parsed = json.loads(out)
+        headings = [s["heading"] for s in parsed["content_ir"]["sections"]]
+        assert any("跨平台编码兼容" in h for h in headings)
+        assert not any("\ufeff" in h for h in headings)
