@@ -4,7 +4,7 @@ Loads non-secret operational settings and resolves API credentials strictly at r
 1. Explicit/process environment variables first (`os.environ`)
 2. Workspace `.env` file (`<workspace>/.env`) if present (loaded on-demand, never cached in public state)
 3. For `GEMINI_API_KEY` ONLY, falls back at runtime to the user's local Antigravity
-   scratch `.env` (`C:\\Users\\a1526\\.gemini\\antigravity\\scratch\\.env`) via `dotenv_values`.
+   scratch `.env` (`~/.gemini/antigravity/scratch/.env`) via `dotenv_values`.
 
 SECURITY INVARIANT:
 Raw secret values are never stored on public attributes, never retained in pickleable state,
@@ -22,7 +22,7 @@ from typing import Any
 
 from dotenv import dotenv_values
 
-DEFAULT_GLOBAL_GEMINI_ENV_PATH = Path(r"C:\Users\a1526\.gemini\antigravity\scratch\.env")
+DEFAULT_GLOBAL_GEMINI_ENV_PATH = Path.home() / ".gemini" / "antigravity" / "scratch" / ".env"
 
 _KNOWN_SECRET_ENV_NAMES: tuple[str, ...] = (
     "GEMINI_API_KEY",
