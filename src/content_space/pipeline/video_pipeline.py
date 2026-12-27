@@ -1,0 +1,646 @@
+"""Three-Tier Cost-Controlled Video Synthesis Engine for Bilibili & YouTube.
+
+Tiers:
+- ``L0_SCRIPT_BUNDLE``: Platform cover PNG + storyboard Markdown/JSON + timestamped ``00:00`` chapters.
+- ``L1_MOTION_SLIDES``: Pillow-rendered 1280x720 (16:9) or 720x1280 (9:16 Shorts) cinematic slides
+  with burned-in subtitle bar & progress bar + synthesized WAV voiceover -> encoded via ``imageio_ffmpeg``
+  into a standards-compliant H.264 + AAC ``.mp4`` video file in ~1 second.
+- ``L2_GENERATIVE_AI``: Strict cost-gate enforcement (raises ``PermissionError`` unless
+  ``approved_high_cost=True``), calling ``gemini-omni-1.2-flash`` via ``google.genai`` Interactions API
+  when live API is enabled and falling back gracefully to L1 MP4 when offline/sandboxed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import imageio_ffmpeg
+from PIL import Image, ImageDraw
+from pydantic import BaseModel, Field
+
+from content_space.contracts import (
+    CanonicalContentIR,
+    ContentSection,
+    MediaAsset,
+    PlatformId,
+    VideoTier,
+)
+from content_space.pipeline.audio_pipeline import (
+    PodcastAudioSynthesizer,
+    _redact_secrets,
+    format_mmss,
+)
+from content_space.pipeline.ir_parser import strip_markdown_to_plain
+from content_space.pipeline.visual_renderer import (
+    VisualCardRenderer,
+    measure_text_width,
+    wrap_mixed_text,
+)
+
+
+class VideoCompositionResult(BaseModel):
+    """Structured output bundle returned by ``TieredVideoComposer.compose_video``."""
+
+    tier: VideoTier
+    platform: PlatformId
+    width: int
+    height: int
+    cover_asset: MediaAsset
+    video_asset: MediaAsset | None = None
+    audio_asset: MediaAsset | None = None
+    storyboard_asset: MediaAsset
+    assets: list[MediaAsset] = Field(default_factory=list)
+    chapters_text: str = ""
+    storyboard_markdown: str = ""
+    engine_used: str = ""
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class TieredVideoComposer:
+    """Cost-aware 3-tier video composer producing L0 storyboards, L1 H.264 MP4s, and L2 Omni Flash videos."""
+
+    OMNI_VIDEO_MODEL: str = "gemini-omni-1.2-flash"
+
+    def __init__(
+        self,
+        renderer: VisualCardRenderer | None = None,
+        audio_synth: PodcastAudioSynthesizer | None = None,
+    ) -> None:
+        self.renderer = renderer or VisualCardRenderer()
+        self.audio_synth = audio_synth or PodcastAudioSynthesizer()
+
+    async def compose_video(
+        self,
+        ir: CanonicalContentIR,
+        platform: PlatformId = PlatformId.BILIBILI,
+        output_dir: Path | str = "video_out",
+        tier: VideoTier = VideoTier.L1_MOTION_SLIDES,
+        short_vertical: bool = False,
+        approved_high_cost: bool = False,
+        allow_live_api: bool = False,
+        gemini_api_key: str | None = None,
+        voiceover_asset: MediaAsset | None = None,
+        fallback_on_unapproved: bool = False,
+    ) -> VideoCompositionResult:
+        """Compose video package according to ``VideoTier`` and cost-gate approval."""
+        # Enforce L2 Cost Gate upfront before doing expensive work
+        unapproved_fallback_note = ""
+        effective_tier = tier
+        if tier == VideoTier.L2_GENERATIVE_AI and not approved_high_cost:
+            if not fallback_on_unapproved:
+                raise PermissionError(
+                    "L2 Generative AI Video requires explicit cost gate approval (approved_high_cost=True)."
+                )
+            effective_tier = VideoTier.L1_MOTION_SLIDES
+            unapproved_fallback_note = "Unapproved L2 request downgraded to L1_MOTION_SLIDES."
+
+        out_path = Path(output_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        width, height = (720, 1280) if short_vertical else (1280, 720)
+
+        # 1. Cover image (16:9 thumbnail or 9:16 short cover)
+        if short_vertical:
+            cover_asset = self._render_vertical_short_cover(ir, platform, out_path)
+        else:
+            cover_asset = self.renderer.render_platform_cover(ir, platform, out_path)
+
+        # 2. Chapters & Storyboard bundle (used across L0, L1, and L2)
+        chapters_text, storyboard_md, storyboard_json = self.build_storyboard_and_chapters(ir, platform)
+        sb_md_file = out_path / f"{platform.value}_storyboard.md"
+        sb_json_file = out_path / f"{platform.value}_storyboard.json"
+        sb_md_file.write_text(storyboard_md, encoding="utf-8")
+        sb_json_file.write_text(json.dumps(storyboard_json, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        storyboard_asset = MediaAsset(
+            kind="html",
+            path=str(sb_md_file),
+            mime_type="text/markdown",
+            caption=f"{platform.value} Video Storyboard & Voiceover Script",
+            metadata={"json_path": str(sb_json_file), "tier": effective_tier.value},
+        )
+
+        # L0: Return immediately without video encoding
+        if effective_tier == VideoTier.L0_SCRIPT_BUNDLE:
+            return VideoCompositionResult(
+                tier=VideoTier.L0_SCRIPT_BUNDLE,
+                platform=platform,
+                width=width,
+                height=height,
+                cover_asset=cover_asset,
+                video_asset=None,
+                audio_asset=None,
+                storyboard_asset=storyboard_asset,
+                assets=[cover_asset, storyboard_asset],
+                chapters_text=chapters_text,
+                storyboard_markdown=storyboard_md,
+                engine_used="l0_storyboard_generator",
+            )
+
+        # L2: Attempt Live Gemini Omni 1.2 Flash generation when approved & live API enabled
+        l2_fallback_note = unapproved_fallback_note
+        if effective_tier == VideoTier.L2_GENERATIVE_AI:
+            if allow_live_api and gemini_api_key and gemini_api_key.strip():
+                mp4_file = out_path / f"{platform.value}_omni_l2.mp4"
+                try:
+                    video_asset = await asyncio.to_thread(
+                        self._call_live_omni_flash_video,
+                        ir=ir,
+                        output_mp4=mp4_file,
+                        short_vertical=short_vertical,
+                        api_key=gemini_api_key.strip(),
+                    )
+                    return VideoCompositionResult(
+                        tier=VideoTier.L2_GENERATIVE_AI,
+                        platform=platform,
+                        width=width,
+                        height=height,
+                        cover_asset=cover_asset,
+                        video_asset=video_asset,
+                        audio_asset=None,
+                        storyboard_asset=storyboard_asset,
+                        assets=[cover_asset, video_asset, storyboard_asset],
+                        chapters_text=chapters_text,
+                        storyboard_markdown=storyboard_md,
+                        engine_used=self.OMNI_VIDEO_MODEL,
+                    )
+                except Exception as exc:
+                    l2_fallback_note = (
+                        f"Live {self.OMNI_VIDEO_MODEL} unavailable ({_redact_secrets(str(exc), gemini_api_key)}); "
+                        "fell back to L1 motion-slides H.264 MP4."
+                    )
+            else:
+                l2_fallback_note = (
+                    "Offline/sandbox mode (allow_live_api=False or no API key); "
+                    "synthesized via L1 motion-slides H.264 MP4 fallback."
+                )
+
+        # L1 (or L2 offline fallback): Render slide PNGs + WAV voiceover + encode H.264/AAC MP4 via ffmpeg
+        narration_full = " ".join(
+            strip_markdown_to_plain(sec.narration_text or sec.body_markdown or sec.heading)
+            for sec in ir.sections
+        )
+        if voiceover_asset is not None and Path(voiceover_asset.path).exists():
+            audio_asset = voiceover_asset
+            audio_engine = str(voiceover_asset.metadata.get("engine", "provided_wav"))
+        else:
+            wav_path = out_path / f"{platform.value}_voiceover.wav"
+            audio_asset, audio_engine = await self.audio_synth.synthesize_audio(
+                narration_text=narration_full,
+                output_path=wav_path,
+                gemini_api_key=gemini_api_key,
+                allow_live_api=allow_live_api,
+            )
+
+        slides_dir = out_path / f"{platform.value}_slides"
+        slide_paths = await asyncio.to_thread(
+            self.render_slide_frames,
+            ir=ir,
+            platform=platform,
+            slides_dir=slides_dir,
+            width=width,
+            height=height,
+        )
+
+        mp4_filename = (
+            f"{platform.value}_l2_fallback_motion.mp4"
+            if tier == VideoTier.L2_GENERATIVE_AI
+            else f"{platform.value}_motion_slides.mp4"
+        )
+        mp4_path = out_path / mp4_filename
+        total_audio_sec = float(audio_asset.duration_seconds or 5.0)
+        section_weights = [max(2.0, float(sec.estimated_seconds or 5.0)) for sec in ir.sections]
+
+        await asyncio.to_thread(
+            self.encode_motion_slides_mp4,
+            slide_paths=slide_paths,
+            section_weights=section_weights,
+            audio_path=Path(audio_asset.path),
+            total_audio_seconds=total_audio_sec,
+            output_mp4=mp4_path,
+        )
+
+        video_meta: dict[str, Any] = {
+            "tier": tier.value,
+            "encoded_via": "imageio_ffmpeg_libx264_aac",
+            "audio_engine": audio_engine,
+            "slide_count": len(slide_paths),
+            "aspect_ratio": "9:16" if short_vertical else "16:9",
+        }
+        if l2_fallback_note:
+            video_meta["l2_fallback_note"] = l2_fallback_note
+
+        video_asset = MediaAsset(
+            kind="video",
+            path=str(mp4_path),
+            mime_type="video/mp4",
+            width=width,
+            height=height,
+            duration_seconds=round(total_audio_sec, 2),
+            caption=f"{platform.value} {'9:16 Short' if short_vertical else '16:9 HD'} Video ({ir.title})",
+            metadata=video_meta,
+        )
+
+        return VideoCompositionResult(
+            tier=effective_tier,
+            platform=platform,
+            width=width,
+            height=height,
+            cover_asset=cover_asset,
+            video_asset=video_asset,
+            audio_asset=audio_asset,
+            storyboard_asset=storyboard_asset,
+            assets=[cover_asset, video_asset, audio_asset, storyboard_asset],
+            chapters_text=chapters_text,
+            storyboard_markdown=storyboard_md,
+            engine_used="ffmpeg-libx264-motion-slides",
+            metadata=video_meta,
+        )
+
+    def build_storyboard_and_chapters(
+        self,
+        ir: CanonicalContentIR,
+        platform: PlatformId,
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Generate ``00:00`` timestamped chapters plus detailed storyboard Markdown & JSON."""
+        chapters: list[str] = []
+        scenes_json: list[dict[str, Any]] = []
+        md_lines = [
+            f"# {ir.title} —— 视频分镜脚本 ({platform.value.upper()})",
+            "",
+            f"> **核心主旨**：{ir.core_thesis or ir.title}",
+            "",
+        ]
+
+        cumulative = 0.0
+        for idx, sec in enumerate(ir.sections, start=1):
+            ts = format_mmss(0.0 if idx == 1 else cumulative)
+            chapters.append(f"{ts} {sec.heading}")
+            dur = max(6.0, float(sec.estimated_seconds or 8.0))
+            narration = strip_markdown_to_plain(sec.narration_text or sec.body_markdown)
+
+            scenes_json.append(
+                {
+                    "scene_index": idx,
+                    "timestamp": ts,
+                    "duration_seconds": round(dur, 1),
+                    "heading": sec.heading,
+                    "key_points": sec.key_points,
+                    "narration_text": narration,
+                    "visual_prompt": sec.visual_prompt,
+                }
+            )
+            md_lines.extend(
+                [
+                    f"## 场景 {idx:02d} [{ts}] {sec.heading}（约 {dur:.0f}s）",
+                    f"- **画面提示词 (B-Roll Prompt)**：{sec.visual_prompt}",
+                    f"- **核心字幕要点**：{' / '.join(sec.key_points[:3])}",
+                    f"- **口播台词**：{narration}",
+                    "",
+                ]
+            )
+            cumulative += dur
+
+        chapters_text = "\n".join(chapters)
+        storyboard_payload = {
+            "content_id": ir.id,
+            "title": ir.title,
+            "platform": platform.value,
+            "total_estimated_seconds": round(cumulative, 1),
+            "chapters": chapters,
+            "scenes": scenes_json,
+        }
+        return chapters_text, "\n".join(md_lines).strip(), storyboard_payload
+
+    def render_slide_frames(
+        self,
+        ir: CanonicalContentIR,
+        platform: PlatformId,
+        slides_dir: Path,
+        width: int = 1280,
+        height: int = 720,
+    ) -> list[Path]:
+        """Render cinematic slide PNG frames with dark backdrop, bullets, subtitle bar & progress bar."""
+        slides_dir.mkdir(parents=True, exist_ok=True)
+        accent = "#FB7299" if platform == PlatformId.BILIBILI else "#FF3B30"
+        accent_rgb = (251, 114, 153) if platform == PlatformId.BILIBILI else (255, 59, 48)
+        sections = list(ir.sections) or [
+            ContentSection(heading=ir.title, key_points=[ir.core_thesis or ir.title], narration_text=ir.title)
+        ]
+        total = len(sections)
+        is_portrait = height > width
+        slide_paths: list[Path] = []
+
+        for idx, sec in enumerate(sections, start=1):
+            base = Image.new("RGBA", (width, height), (13, 17, 26, 255))
+            overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+            odraw = ImageDraw.Draw(overlay)
+
+            # Soft cinematic ambient glow shapes
+            odraw.ellipse(
+                (int(width * 0.65), -int(height * 0.25), int(width * 1.15), int(height * 0.45)),
+                fill=(*accent_rgb, 34),
+            )
+            odraw.ellipse(
+                (-int(width * 0.18), int(height * 0.55), int(width * 0.35), int(height * 1.15)),
+                fill=(56, 189, 248, 24),
+            )
+
+            pad_x = 56 if is_portrait else 80
+            top_y = 54 if is_portrait else 46
+
+            # Semi-transparent bottom subtitle bar
+            sub_bar_h = 190 if is_portrait else 132
+            sub_bar_bottom = height - (44 if is_portrait else 32)
+            sub_bar_top = sub_bar_bottom - sub_bar_h
+            odraw.rounded_rectangle(
+                (pad_x - 16, sub_bar_top, width - pad_x + 16, sub_bar_bottom),
+                radius=18,
+                fill=(7, 10, 17, 214),
+                outline=(255, 255, 255, 36),
+                width=2,
+            )
+
+            composed = Image.alpha_composite(base, overlay).convert("RGB")
+            draw = ImageDraw.Draw(composed)
+
+            # Header bar: Scene badge + document title
+            font_meta = self.renderer.get_font(22 if is_portrait else 21, bold=True)
+            scene_badge = f"SCENE {idx:02d} / {total:02d}"
+            sb_w = int(measure_text_width(draw, scene_badge, font_meta)) + 36
+            draw.rounded_rectangle((pad_x, top_y, pad_x + sb_w, top_y + 40), radius=10, fill=accent)
+            draw.text((pad_x + 18, top_y + 7), scene_badge, fill="#FFFFFF", font=font_meta)
+
+            font_doc = self.renderer.get_font(20, bold=False)
+            doc_short = ir.title if len(ir.title) <= 28 else ir.title[:27] + "…"
+            dw = measure_text_width(draw, doc_short, font_doc)
+            if not is_portrait:
+                draw.text((width - pad_x - dw, top_y + 9), doc_short, fill="#94A3B8", font=font_doc)
+
+            # Section Heading
+            heading_size = 44 if is_portrait else 46
+            font_heading = self.renderer.get_font(heading_size, bold=True)
+            h_lines = wrap_mixed_text(draw, sec.heading, font_heading, max_width=width - pad_x * 2, max_lines=2)
+            cursor_y = top_y + 68
+            for hline in h_lines:
+                draw.text((pad_x, cursor_y), hline, fill="#F8FAFC", font=font_heading)
+                cursor_y += int(heading_size * 1.30)
+
+            draw.rectangle((pad_x, cursor_y + 6, pad_x + 88, cursor_y + 12), fill=accent)
+            cursor_y += 32
+
+            # Key Bullets
+            bullet_font_size = 27 if is_portrait else 28
+            font_bullet = self.renderer.get_font(bullet_font_size, bold=False)
+            font_bnum = self.renderer.get_font(22, bold=True)
+            points = sec.key_points[: (4 if is_portrait else 3)] or [ir.core_thesis or sec.heading]
+
+            for b_idx, pt in enumerate(points, start=1):
+                clean_pt = strip_markdown_to_plain(pt)
+                pt_lines = wrap_mixed_text(
+                    draw,
+                    clean_pt,
+                    font_bullet,
+                    max_width=width - pad_x * 2 - 74,
+                    max_lines=2,
+                )
+                row_h = max(56, len(pt_lines) * int(bullet_font_size * 1.38) + 18)
+                if cursor_y + row_h > sub_bar_top - 18:
+                    break
+
+                draw.rounded_rectangle(
+                    (pad_x, cursor_y + 4, pad_x + 44, cursor_y + 44),
+                    radius=10,
+                    fill="#1E2638",
+                    outline=accent,
+                    width=2,
+                )
+                b_txt = f"{b_idx}"
+                bw = measure_text_width(draw, b_txt, font_bnum)
+                draw.text((pad_x + (44 - bw) / 2, cursor_y + 10), b_txt, fill=accent, font=font_bnum)
+
+                by = cursor_y + 4
+                for pline in pt_lines:
+                    draw.text((pad_x + 62, by), pline, fill="#E2E8F0", font=font_bullet)
+                    by += int(bullet_font_size * 1.36)
+
+                cursor_y += row_h + 12
+
+            # Burned-in Subtitle Text inside bottom semi-transparent subtitle bar
+            narration = strip_markdown_to_plain(sec.narration_text or sec.body_markdown or sec.heading)
+            font_sub = self.renderer.get_font(24 if is_portrait else 25, bold=False)
+            sub_lines = wrap_mixed_text(
+                draw,
+                narration,
+                font_sub,
+                max_width=width - pad_x * 2,
+                max_lines=3 if is_portrait else 2,
+            )
+            sy = sub_bar_top + 22
+            for sline in sub_lines:
+                sw = measure_text_width(draw, sline, font_sub)
+                sx = (width - sw) / 2.0
+                draw.text((sx, sy), sline, fill="#FDE68A", font=font_sub)
+                sy += 36
+
+            # Bottom Progress Bar
+            bar_y = height - 14
+            draw.rectangle((0, bar_y, width, height), fill="#1E293B")
+            prog_w = int(width * (idx / float(total)))
+            draw.rectangle((0, bar_y, max(16, prog_w), height), fill=accent)
+
+            frame_path = slides_dir / f"slide_{idx:02d}.png"
+            composed.save(frame_path, format="PNG")
+            slide_paths.append(frame_path)
+
+        return slide_paths
+
+    def encode_motion_slides_mp4(
+        self,
+        slide_paths: list[Path],
+        section_weights: list[float],
+        audio_path: Path,
+        total_audio_seconds: float,
+        output_mp4: Path,
+    ) -> Path:
+        """Encode slide PNG frames + WAV voiceover into an H.264 + AAC MP4 using ``imageio_ffmpeg``."""
+        if not slide_paths:
+            raise ValueError("Cannot encode motion-slides MP4 without at least one rendered slide PNG.")
+
+        output_mp4.parent.mkdir(parents=True, exist_ok=True)
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+
+        # Allocate exact per-slide display durations proportional to section weights
+        weights = section_weights[: len(slide_paths)]
+        while len(weights) < len(slide_paths):
+            weights.append(5.0)
+        weight_sum = sum(weights) or float(len(slide_paths))
+        target_total = max(2.4, float(total_audio_seconds))
+        durations = [max(0.8, round(target_total * (w / weight_sum), 3)) for w in weights]
+
+        # Build ffconcat manifest (UTF-8 without BOM; forward-slash paths; repeat final frame)
+        concat_lines = ["ffconcat version 1.0"]
+        for frame_path, dur in zip(slide_paths, durations):
+            posix_path = frame_path.resolve().as_posix().replace("'", r"'\''")
+            concat_lines.append(f"file '{posix_path}'")
+            concat_lines.append(f"duration {dur:.3f}")
+        last_posix = slide_paths[-1].resolve().as_posix().replace("'", r"'\''")
+        concat_lines.append(f"file '{last_posix}'")
+
+        concat_file = output_mp4.parent / f"{output_mp4.stem}_concat.txt"
+        concat_file.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_file.resolve()),
+            "-i",
+            str(audio_path.resolve()),
+            "-vf",
+            "fps=12,format=yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            "-shortest",
+            str(output_mp4.resolve()),
+        ]
+
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not output_mp4.exists() or output_mp4.stat().st_size == 0:
+            stderr_tail = (proc.stderr or "")[-600:]
+            raise RuntimeError(f"ffmpeg failed to encode MP4 (exit={proc.returncode}): {stderr_tail}")
+
+        return output_mp4
+
+    def _render_vertical_short_cover(
+        self,
+        ir: CanonicalContentIR,
+        platform: PlatformId,
+        output_dir: Path,
+    ) -> MediaAsset:
+        """Render a 9:16 (720x1280) vertical cover PNG for YouTube Shorts / vertical video."""
+        w, h = 720, 1280
+        accent = "#FF3B30" if platform == PlatformId.YOUTUBE else "#FB7299"
+        img = Image.new("RGB", (w, h), "#10131C")
+        draw = ImageDraw.Draw(img)
+
+        draw.ellipse((360, -120, 860, 380), fill="#231924")
+        draw.rectangle((0, 0, w, 12), fill=accent)
+
+        font_badge = self.renderer.get_font(26, bold=True)
+        label = f"{platform.value.upper()} SHORTS"
+        bw = int(measure_text_width(draw, label, font_badge)) + 44
+        draw.rounded_rectangle((56, 120, 56 + bw, 174), radius=27, fill=accent)
+        draw.text((78, 131), label, fill="#FFFFFF", font=font_badge)
+
+        font_title = self.renderer.get_font(54, bold=True)
+        t_lines = wrap_mixed_text(draw, ir.title, font_title, max_width=w - 112, max_lines=5)
+        cy = 240
+        for tl in t_lines:
+            draw.text((56, cy), tl, fill="#F8FAFC", font=font_title)
+            cy += 72
+
+        font_sub = self.renderer.get_font(30, bold=False)
+        sub_lines = wrap_mixed_text(draw, ir.core_thesis or ir.title, font_sub, max_width=w - 112, max_lines=4)
+        cy += 36
+        for sl in sub_lines:
+            draw.text((56, cy), sl, fill="#94A3B8", font=font_sub)
+            cy += 44
+
+        cover_file = output_dir / f"{platform.value}_shorts_cover.png"
+        img.save(cover_file, format="PNG")
+        return MediaAsset(
+            kind="image",
+            path=str(cover_file),
+            mime_type="image/png",
+            width=w,
+            height=h,
+            caption=f"{platform.value} 9:16 Shorts Cover | {ir.title}",
+            metadata={"platform": platform.value, "aspect_ratio": "9:16"},
+        )
+
+    def _call_live_omni_flash_video(
+        self,
+        ir: CanonicalContentIR,
+        output_mp4: Path,
+        short_vertical: bool,
+        api_key: str,
+    ) -> MediaAsset:
+        """Call ``gemini-omni-1.2-flash`` via official ``google.genai`` Interactions API."""
+        from google import genai
+
+        aspect = "9:16" if short_vertical else "16:9"
+        width, height = (720, 1280) if short_vertical else (1280, 720)
+
+        scene_prompts: list[str] = []
+        for idx, sec in enumerate(ir.sections[:3]):
+            start_s = idx * 3
+            end_s = min(10, start_s + 3 if idx < 2 else 10)
+            scene_prompts.append(f"[{start_s}-{end_s}s] {sec.visual_prompt}")
+        full_prompt = (
+            f"Cinematic educational explainer video for '{ir.title}'. "
+            + " ".join(scene_prompts)
+            + " Include calm modern ambient background music."
+        )
+
+        client = genai.Client(api_key=api_key)
+        interaction = client.interactions.create(
+            model=self.OMNI_VIDEO_MODEL,
+            input=full_prompt,
+            response_format={
+                "type": "video",
+                "aspect_ratio": aspect,
+                "duration": "10s",
+                "resolution": "720p",
+            },
+        )
+        output_video = getattr(interaction, "output_video", None)
+        if output_video is None:
+            raise RuntimeError("Gemini Omni 1.2 Flash response returned no output_video.")
+
+        if getattr(output_video, "data", None):
+            raw = output_video.data
+            video_bytes = base64.b64decode(raw) if isinstance(raw, str) else bytes(raw)
+            output_mp4.write_bytes(video_bytes)
+        elif getattr(output_video, "uri", None):
+            video_bytes = client.files.download(file=output_video.uri)
+            output_mp4.write_bytes(video_bytes)
+        else:
+            raise RuntimeError("Gemini Omni 1.2 Flash output_video contained neither data nor uri.")
+
+        return MediaAsset(
+            kind="video",
+            path=str(output_mp4),
+            mime_type="video/mp4",
+            width=width,
+            height=height,
+            duration_seconds=10.0,
+            caption=f"Gemini Omni 1.2 Flash Generative Video ({ir.title})",
+            metadata={"engine": self.OMNI_VIDEO_MODEL, "aspect_ratio": aspect},
+        )
