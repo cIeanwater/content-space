@@ -1,0 +1,21 @@
+{
+  "name": "content-space",
+  "displayName": "Content Space",
+  "version": "0.1.0",
+  "description": "Cross-modal 1-to-8 content adaptation, graded-autonomy persona reply agents, cost-first multi-model routing, and unified creator showcase across Zhihu, Xiaohongshu, Bilibili, X, CSDN, WeChat Official Account, Xiaoyuzhou, and YouTube.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "将我的深度文章一键跨模态适配到知乎、小红书图卡、B站、X、公众号等 8 大平台",
+    "实时同步 8 大平台互动评论，用 AI 精选高价值提问并生成各平台人设回复草稿",
+    "打开 Content Space 全域内容空间面板，预览跨模态产物与模型成本路由"
+  ],
+  "author": {
+    "name": "Content Space Contributors",
+    "url": "https://github.com/content-space/content-space"
+  },
+  "homepage": "https://github.com/content-space/content-space#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/content-space/content-space.git"
+  }
+}
