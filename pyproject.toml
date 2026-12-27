@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "content-space"
+version = "0.1.0"
+description = "Antigravity Plugin & MCP Hub for 8-platform cross-modal content adaptation, persona reply agents, model routing, and minimalist unified showcase."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Content Space Contributors" }
+]
+keywords = [
+    "antigravity",
+    "mcp",
+    "mcp-app",
+    "multi-platform",
+    "cross-modal",
+    "content-creator",
+    "gemini",
+]
+dependencies = [
+    "mcp>=1.6.0",
+    "pydantic>=2.7.0",
+    "httpx>=0.27.0",
+    "python-dotenv>=1.0.1",
+    "Pillow>=10.4.0",
+    "imageio-ffmpeg>=0.5.1",
+    "google-genai>=1.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "markdown>=3.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+content-space = "content_space.cli:main"
+content-space-mcp = "content_space.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/content_space"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src"]
