@@ -276,6 +276,7 @@ def test_mcp_config_crossplatform_portability() -> None:
     args = server.get("args")
     assert args == [
         "run",
+        "--quiet",
         "--directory",
         "${PLUGIN_ROOT}",
         "content-space-mcp",
@@ -288,6 +289,7 @@ def test_mcp_config_crossplatform_portability() -> None:
     assert env.get("PYTHONUTF8") == "1"
     assert env.get("PYTHONIOENCODING") == "utf-8"
     assert env.get("UV_NO_PROGRESS") == "1"
+    assert env.get("NO_COLOR") == "1"
     forbidden_env_markers = ("KEY", "SECRET", "TOKEN", "PASSWORD", "COOKIE", "AUTH")
     for env_key, env_val in env.items():
         assert not _LEAKED_API_KEY_RE.search(str(env_val))
@@ -1075,3 +1077,107 @@ def test_full_codebase_hygiene_zero_secrets_and_hardcoded_paths() -> None:
 
     assert not leaked_key_hits, f"Detected leaked API key pattern(s) at: {leaked_key_hits}"
     assert not hardcoded_path_hits, f"Detected hardcoded user home path(s) at: {hardcoded_path_hits}"
+
+
+def test_gitattributes_uv_lock_and_pyproject_dependency_floors() -> None:
+    gitattr_path = REPO_ROOT / ".gitattributes"
+    assert gitattr_path.is_file(), ".gitattributes must exist at repository root"
+    assert "* text=auto eol=lf" in gitattr_path.read_text(encoding="utf-8")
+
+    uv_lock_path = REPO_ROOT / "uv.lock"
+    assert uv_lock_path.is_file(), "uv.lock must be generated and committed"
+    assert "content-space" in uv_lock_path.read_text(encoding="utf-8")
+
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"mcp>=2.0.0"' in pyproject_text
+    assert '"google-genai>=2.0.0"' in pyproject_text
+
+
+def test_bootstrap_uv_fallback_paths_macos_gui_tip_o_binary_and_race_recheck(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    bootstrap = _load_bootstrap_module()
+    fake_home = tmp_path / "home"
+    fake_local_app = tmp_path / "localappdata"
+    mac_uv = fake_home / ".local" / "bin" / "uv"
+    win_uv = fake_local_app / "Microsoft" / "WinGet" / "Links" / "uv.exe"
+    mac_uv.parent.mkdir(parents=True)
+    win_uv.parent.mkdir(parents=True)
+    mac_uv.write_bytes(b"")
+    win_uv.write_bytes(b"")
+
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_local_app))
+    monkeypatch.setattr(
+        bootstrap.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(args=a[0], returncode=0, stdout="uv 0.6.0\n", stderr=""),
+    )
+
+    orig_is_file = Path.is_file
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda self: (self in (mac_uv, win_uv))
+        if str(self) in ("/opt/homebrew/bin/uv", "/usr/local/bin/uv")
+        else orig_is_file(self),
+    )
+
+    mac_res = bootstrap.check_uv_installed(
+        platform_name="darwin",
+        which_fn=lambda _: None,
+        search_fallback_paths=True,
+    )
+    assert mac_res["available"] is True
+    assert mac_res["path"] == str(mac_uv)
+    assert mac_res["gui_path_tip"] and "/usr/local/bin" in mac_res["gui_path_tip"]
+    assert "macOS GUI PATH tip" in mac_res["detail"]
+
+    mac_std = bootstrap.check_uv_installed(
+        platform_name="darwin",
+        which_fn=lambda _: "/usr/local/bin/uv",
+    )
+    assert mac_std["available"] is True
+    assert mac_std["gui_path_tip"] is None
+
+    win_res = bootstrap.check_uv_installed(
+        platform_name="win32",
+        which_fn=lambda _: None,
+        search_fallback_paths=True,
+    )
+    assert win_res["available"] is True
+    assert win_res["path"] == str(win_uv)
+
+    # Verify O_BINARY flag inclusion and FileExistsError race re-verification
+    repo = tmp_path / "env_race_repo"
+    repo.mkdir()
+    (repo / ".env.example").write_text("CONTENT_SPACE_WEB_PORT=8765\n", encoding="utf-8")
+
+    monkeypatch.setattr(os, "O_BINARY", 0x8000, raising=False)
+    captured_flags: list[int] = []
+    real_os_open = os.open
+
+    def _spy_open(path_str: str, flags: int, mode: int = 0o777) -> int:
+        captured_flags.append(flags)
+        return real_os_open(path_str, flags, mode)
+
+    monkeypatch.setattr(bootstrap.os, "open", _spy_open)
+    ok_init = bootstrap.ensure_env_file(repo, create_if_missing=True)
+    assert ok_init["ok"] is True and ok_init["created"] is True
+    assert captured_flags and (captured_flags[0] & 0x8000) == 0x8000
+    (repo / ".env").unlink()
+
+    # Simulate concurrent directory creation race raising FileExistsError
+    def _race_dir_open(path_str: str, flags: int, mode: int = 0o777) -> int:
+        Path(path_str).mkdir(exist_ok=True)
+        raise FileExistsError("simulated race")
+
+    monkeypatch.setattr(bootstrap.os, "open", _race_dir_open)
+    race_res = bootstrap.ensure_env_file(repo, create_if_missing=True)
+    assert race_res["ok"] is False
+    assert race_res["refused"] is True
+    assert race_res["reason"] == "env_not_regular_file"

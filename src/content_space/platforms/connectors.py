@@ -382,6 +382,12 @@ class BasePlatformConnector(PlatformConnectorProtocol):
         """Create an async HTTP client with optional injected mock transport."""
         return httpx.AsyncClient(transport=self._http_transport, timeout=20.0)
 
+    def has_live_credentials(self) -> bool:
+        """Return True when live API credentials are configured for this platform connector."""
+        return False
+
+    _has_live_credentials = has_live_credentials
+
     @property
     def studio_url(self) -> str:
         """Return the official creator studio URL for this platform."""
@@ -864,6 +870,12 @@ class XConnector(BasePlatformConnector):
 
     platform_id = PlatformId.X
 
+    def has_live_credentials(self) -> bool:
+        """Return True when X OAuth2 or Bearer credentials are configured."""
+        return bool(self._get_secret("X_ACCESS_TOKEN") or self._get_secret("X_BEARER_TOKEN"))
+
+    _has_live_credentials = has_live_credentials
+
     def _resolve_tweets(self, artifact: AdaptedArtifact) -> list[str]:
         if artifact.thread_items:
             return [item.strip() for item in artifact.thread_items if item.strip()]
@@ -1073,6 +1085,12 @@ class WechatMpConnector(BasePlatformConnector):
     """Connector for WeChat Official Accounts (微信公众号) supporting Draft API and inline-CSS HTML export."""
 
     platform_id = PlatformId.WECHAT_MP
+
+    def has_live_credentials(self) -> bool:
+        """Return True when WeChat MP AppID and AppSecret are both configured."""
+        return bool(self._get_secret("WECHAT_MP_APP_ID") and self._get_secret("WECHAT_MP_APP_SECRET"))
+
+    _has_live_credentials = has_live_credentials
 
     def _validate_platform_specific(self, artifact: AdaptedArtifact) -> list[str]:
         warnings: list[str] = []
@@ -1312,6 +1330,12 @@ class YoutubeConnector(BasePlatformConnector):
     """Connector for YouTube (Data API v3 video draft/metrics & publish-ready bundle fallback)."""
 
     platform_id = PlatformId.YOUTUBE
+
+    def has_live_credentials(self) -> bool:
+        """Return True when YouTube Data API v3 access token is configured."""
+        return bool(self._get_secret("YOUTUBE_ACCESS_TOKEN"))
+
+    _has_live_credentials = has_live_credentials
 
     def _validate_platform_specific(self, artifact: AdaptedArtifact) -> list[str]:
         notes_ts = _TIMESTAMP_RE.findall(artifact.show_notes) if artifact.show_notes.strip() else []

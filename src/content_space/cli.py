@@ -2,7 +2,7 @@
 
 Subcommands:
 - `mcp`    : Start the Antigravity MCP Server & SEP-1865 MCP App over stdio
-- `serve`  : Start the standalone local FastAPI web workspace via uvicorn
+- `serve`  : Start the standalone local FastAPI web workspace via uvicorn (alias: `web`)
 - `adapt`  : Parse source text/file into Content IR and adapt across target platforms
 - `sync`   : Run live platform engagement sync & fresh comment triage
 - `curate` : Curate high-value reader feedback and filter out low-substance water/spam
@@ -189,13 +189,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Local storage directory for SQLite WAL DB, media, and export bundles.",
     )
 
-    # 2. serve
+    # 2. serve (alias: web)
     p_serve = subparsers.add_parser(
         "serve",
-        help="Start the standalone local FastAPI Web UI server.",
+        aliases=["web"],
+        help="Start the standalone local FastAPI Web UI server (alias: web).",
     )
-    p_serve.add_argument("--host", type=str, default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
-    p_serve.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
+    p_serve.add_argument(
+        "--host",
+        type=str,
+        default=None,
+        help="Bind host (defaults to CONTENT_SPACE_WEB_HOST or 127.0.0.1).",
+    )
+    p_serve.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Bind port (defaults to CONTENT_SPACE_WEB_PORT or 8765).",
+    )
     p_serve.add_argument("--data-dir", type=str, default=None, help="Local data directory.")
     p_serve.add_argument("--open", action="store_true", help="Open the local Web UI in the default browser.")
 
@@ -287,14 +298,27 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     from content_space.web_server import create_web_app
 
-    host = str(args.host or "127.0.0.1").strip()
-    port = int(args.port)
-    if not (1 <= port <= 65535):
+    if args.port is not None and not (1 <= int(args.port) <= 65535):
         raise ValueError("Port must be between 1 and 65535.")
 
     app = create_web_app(data_dir=args.data_dir)
     svc = getattr(app.state, "content_space_service", None)
     try:
+        raw_host = (
+            args.host
+            if (args.host is not None and str(args.host).strip())
+            else (svc.settings.web_host if svc is not None else "127.0.0.1")
+        )
+        host = str(raw_host).strip() or "127.0.0.1"
+        raw_port = (
+            args.port
+            if args.port is not None
+            else (svc.settings.web_port if svc is not None else 8765)
+        )
+        port = int(raw_port)
+        if not (1 <= port <= 65535):
+            raise ValueError("Port must be between 1 and 65535.")
+
         browse_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
         if ":" in browse_host and not browse_host.startswith("["):
             browse_host = f"[{browse_host}]"
@@ -457,7 +481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     _configure_stream_utf8("stdout", "stderr")
     try:
-        if args.command == "serve":
+        if args.command in ("serve", "web"):
             return _cmd_serve(args)
         if args.command == "adapt":
             return _cmd_adapt(args)

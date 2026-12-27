@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import time
+from uuid import uuid4
 
 from content_space.contracts import AutonomyLevel, PlatformId, PlatformPersona
 
@@ -481,13 +484,20 @@ class PersonaRegistry:
 
     def _load_from_disk(self) -> None:
         path = self.storage_path
-        if path is None or not path.exists():
+        if path is None or not path.is_file():
             return
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            raw_text = path.read_text(encoding="utf-8").strip()
+            if not raw_text:
+                return
+            raw = json.loads(raw_text)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return
+
         items: list[dict] = []
         if isinstance(raw, dict):
             if "personas" in raw and isinstance(raw["personas"], list):
-                items = raw["personas"]
+                items = [item for item in raw["personas"] if isinstance(item, dict)]
             else:
                 for key, val in raw.items():
                     if isinstance(val, dict):
@@ -498,11 +508,14 @@ class PersonaRegistry:
             items = [item for item in raw if isinstance(item, dict)]
 
         for entry in items:
-            persona = PlatformPersona.model_validate(entry)
-            self._personas[persona.platform] = persona
+            try:
+                persona = PlatformPersona.model_validate(entry)
+                self._personas[persona.platform] = persona
+            except Exception:
+                continue
 
     def save(self) -> Path | None:
-        """Persist current personas to `<data_dir>/personas.json` if `data_dir` was supplied."""
+        """Persist current personas atomically to `<data_dir>/personas.json` if `data_dir` was supplied."""
         path = self.storage_path
         if path is None:
             return None
@@ -511,10 +524,28 @@ class PersonaRegistry:
             pid.value: self._personas[pid].model_dump(mode="json")
             for pid in PlatformId
         }
-        path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+        try:
+            tmp_path.write_text(serialized, encoding="utf-8")
+            last_err: OSError | None = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, path)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    if attempt < 4:
+                        time.sleep(0.015 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
         return path
 
     def get_persona(self, platform: PlatformId | str) -> PlatformPersona:

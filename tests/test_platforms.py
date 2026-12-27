@@ -716,8 +716,9 @@ def test_external_mcp_bridge_persistence_and_registry_spec_merging(tmp_path: Pat
     assert specs_by_id[PlatformId.XIAOHONGSHU].external_mcp_server == "xiaohongshu-mcp"
     assert specs_by_id[PlatformId.XIAOHONGSHU].default_connector_mode == ConnectorMode.EXTERNAL_MCP
 
-    # Disabled bridge records server name but preserves fallback default_connector_mode
-    assert specs_by_id[PlatformId.BILIBILI].external_mcp_server == "bilibili-mcp"
+    # Disabled bridge stays persisted in bridge registry without overriding active PlatformSpec
+    assert reloaded.get_mcp_bridge(PlatformId.BILIBILI) == bili_disabled_cfg
+    assert specs_by_id[PlatformId.BILIBILI].external_mcp_server is None
     assert specs_by_id[PlatformId.BILIBILI].default_connector_mode == ConnectorMode.EXPORT_BUNDLE
 
     assert reloaded.remove_mcp_bridge(PlatformId.BILIBILI) is True
@@ -1607,5 +1608,101 @@ async def test_fetch_metrics_fallback_consistency_across_all_8_platforms(tmp_pat
     assert yt_bad_stats.platform == PlatformId.YOUTUBE
     assert yt_bad_stats.connected is False
     assert yt_bad_stats.connector_mode == ConnectorMode.OFFICIAL_API
+
+
+def test_connector_has_live_credentials_matrix() -> None:
+    from content_space.platforms.connectors import create_platform_connector
+
+    for pid in (
+        PlatformId.ZHIHU,
+        PlatformId.XIAOHONGSHU,
+        PlatformId.BILIBILI,
+        PlatformId.CSDN,
+        PlatformId.XIAOYUZHOU,
+    ):
+        conn = create_platform_connector(pid, secret_getter=lambda _: "any_val", live_api=True)
+        assert conn.has_live_credentials() is False
+        assert conn._has_live_credentials() is False
+
+    x_none = create_platform_connector(PlatformId.X, secret_getter=lambda _: "   ", live_api=True)
+    assert x_none.has_live_credentials() is False and x_none._has_live_credentials() is False
+    x_acc = create_platform_connector(
+        PlatformId.X,
+        secret_getter=lambda k: "x_acc_ok" if k == "X_ACCESS_TOKEN" else None,
+        live_api=True,
+    )
+    assert x_acc.has_live_credentials() is True and x_acc._has_live_credentials() is True
+    x_ber = create_platform_connector(
+        PlatformId.X,
+        secret_getter=lambda k: "x_ber_ok" if k == "X_BEARER_TOKEN" else None,
+        live_api=True,
+    )
+    assert x_ber.has_live_credentials() is True and x_ber._has_live_credentials() is True
+
+    wx_half = create_platform_connector(
+        PlatformId.WECHAT_MP,
+        secret_getter=lambda k: "wx_id" if k == "WECHAT_MP_APP_ID" else None,
+        live_api=True,
+    )
+    assert wx_half.has_live_credentials() is False and wx_half._has_live_credentials() is False
+    wx_full = create_platform_connector(
+        PlatformId.WECHAT_MP,
+        secret_getter=lambda k: "wx_val" if k in ("WECHAT_MP_APP_ID", "WECHAT_MP_APP_SECRET") else None,
+        live_api=True,
+    )
+    assert wx_full.has_live_credentials() is True and wx_full._has_live_credentials() is True
+
+    yt_no = create_platform_connector(PlatformId.YOUTUBE, secret_getter=lambda _: None, live_api=True)
+    assert yt_no.has_live_credentials() is False and yt_no._has_live_credentials() is False
+    yt_yes = create_platform_connector(
+        PlatformId.YOUTUBE,
+        secret_getter=lambda k: "yt_tok_ok" if k == "YOUTUBE_ACCESS_TOKEN" else None,
+        live_api=True,
+    )
+    assert yt_yes.has_live_credentials() is True and yt_yes._has_live_credentials() is True
+
+
+def test_external_mcp_bridge_registry_atomic_write_and_corrupt_json_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from content_space.platforms.mcp_bridge import ExternalMCPBridgeRegistry
+
+    bridge_file = tmp_path / "external_mcp_bridges.json"
+    for corrupt_payload in (
+        "{corrupt_json",
+        "",
+        "12345",
+        '{"bridges": ["not-a-dict", {"platform": "invalid_platform"}]}',
+    ):
+        bridge_file.write_text(corrupt_payload, encoding="utf-8")
+        reg = ExternalMCPBridgeRegistry(data_dir=tmp_path)
+        assert reg.list_bridges() == []
+
+    replaced_pairs: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def _spy_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        replaced_pairs.append((Path(src), Path(dst)))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _spy_replace)
+    reg = ExternalMCPBridgeRegistry(data_dir=tmp_path)
+    reg.register_bridge(
+        ExternalMCPBridgeConfig(
+            platform=PlatformId.ZHIHU,
+            server_name="zh-atomic-mcp",
+            command="uvx",
+            args=["zh-mcp"],
+        )
+    )
+    assert len(replaced_pairs) == 1
+    src_tmp, dst_final = replaced_pairs[0]
+    assert dst_final == bridge_file
+    assert src_tmp.suffix == ".tmp"
+    assert not src_tmp.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
 
 

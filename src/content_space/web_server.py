@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -100,11 +101,33 @@ def _reject_nan_inf_constant(const: str) -> Any:
     raise ValueError(f"Non-standard JSON float constant {const!r} is not permitted.")
 
 
+def _parse_host_header_hostname(host_hdr: str) -> tuple[bool, str]:
+    """Safely parse an HTTP `Host` header (`host[:port]` or `[ipv6][:port]`)."""
+    if not host_hdr:
+        return True, ""
+    try:
+        parsed_host = urlparse(f"http://{host_hdr}")
+        _ = parsed_host.port
+        hostname = (parsed_host.hostname or "").lower()
+        if not hostname:
+            return False, ""
+        if host_hdr.startswith("["):
+            ipaddress.IPv6Address(hostname.split("%", 1)[0])
+        return True, hostname
+    except ValueError:
+        return False, ""
+
+
 def _validate_same_origin_request(request: Request) -> str | None:
     """Block cross-site browser CSRF requests against localhost `POST /api/tools/*`."""
     sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
     if sec_fetch_site == "cross-site":
         return "Cross-site browser requests to local Content Space tools are forbidden."
+
+    host_hdr = (request.headers.get("host") or "").strip()
+    host_ok, req_host = _parse_host_header_hostname(host_hdr)
+    if not host_ok:
+        return "Malformed Host header."
 
     origin = (request.headers.get("origin") or "").strip()
     if origin:
@@ -116,8 +139,6 @@ def _validate_same_origin_request(request: Request) -> str | None:
         except ValueError:
             return "Malformed Origin header."
 
-        host_hdr = (request.headers.get("host") or "").strip()
-        req_host = (urlparse(f"http://{host_hdr}").hostname or "").lower() if host_hdr else ""
         if origin_host not in _ALLOWED_LOCAL_ORIGIN_HOSTS and (not req_host or origin_host != req_host):
             return f"Cross-origin request from {origin_host or origin!r} is forbidden."
 

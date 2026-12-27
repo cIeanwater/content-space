@@ -7,9 +7,11 @@ import json
 import os
 import re
 import shutil
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import get_default_environment, stdio_client
@@ -123,23 +125,34 @@ class ExternalMCPBridgeRegistry:
         self._load()
 
     def _load(self) -> None:
-        """Load persisted bridge definitions from JSON if the file exists."""
+        """Load persisted bridge definitions from JSON if the file exists (tolerating corrupt files)."""
+        self._bridges = {}
         if not self.storage_path.is_file():
             return
-        raw_text = self.storage_path.read_text(encoding="utf-8").strip()
-        if not raw_text:
+        try:
+            raw_text = self.storage_path.read_text(encoding="utf-8").strip()
+            if not raw_text:
+                return
+            parsed = json.loads(raw_text)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             return
-        parsed = json.loads(raw_text)
+
         entries = parsed.get("bridges", parsed) if isinstance(parsed, dict) else parsed
         loaded: dict[PlatformId, ExternalMCPBridgeConfig] = {}
+        candidate_items: list[Any] = []
         if isinstance(entries, list):
-            for item in entries:
-                cfg = ExternalMCPBridgeConfig.model_validate(item)
-                loaded[cfg.platform] = cfg
+            candidate_items = entries
         elif isinstance(entries, dict):
-            for item in entries.values():
+            candidate_items = list(entries.values())
+
+        for item in candidate_items:
+            if not isinstance(item, dict):
+                continue
+            try:
                 cfg = ExternalMCPBridgeConfig.model_validate(item)
                 loaded[cfg.platform] = cfg
+            except Exception:
+                continue
         self._bridges = loaded
 
     def _save(self) -> None:
@@ -147,12 +160,30 @@ class ExternalMCPBridgeRegistry:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         ordered = [cfg.model_dump(mode="json") for cfg in self.list_bridges()]
         payload = {"bridges": ordered}
-        tmp_path = self.storage_path.with_suffix(".json.tmp")
-        tmp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        tmp_path = self.storage_path.with_name(
+            f".{self.storage_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
         )
-        os.replace(tmp_path, self.storage_path)
+        try:
+            tmp_path.write_text(serialized, encoding="utf-8")
+            last_err: OSError | None = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, self.storage_path)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    if attempt < 4:
+                        time.sleep(0.015 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     def register_bridge(self, cfg: ExternalMCPBridgeConfig) -> ExternalMCPBridgeConfig:
         """Register or update an external MCP server bridge for ``cfg.platform``."""

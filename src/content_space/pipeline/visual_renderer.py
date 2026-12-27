@@ -67,7 +67,17 @@ _REGULAR_FONT_CANDIDATES: tuple[str, ...] = (
 
 _MONO_FONT_CANDIDATES: tuple[str, ...] = (
     r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
     r"C:\Windows\Fonts\consola.ttf",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
     "/System/Library/Fonts/Menlo.ttc",
     "/System/Library/Fonts/SFNSMono.ttf",
     "/Library/Fonts/SF-Mono-Regular.otf",
@@ -178,11 +188,16 @@ _BARE_URL_RE = re.compile(r"(?<![\"'=(A-Za-z0-9])(https?://[A-Za-z0-9\-._~:/?#\[
 
 
 def resolve_cjk_font_path(bold: bool = False, mono: bool = False) -> str | None:
-    """Locate an installed CJK-capable TrueType/OpenType font file on disk."""
+    """Locate an installed, loadable CJK-capable TrueType/OpenType font file on disk."""
     candidates = _MONO_FONT_CANDIDATES if mono else (_BOLD_FONT_CANDIDATES if bold else _REGULAR_FONT_CANDIDATES)
     for candidate in candidates:
-        if os.path.exists(candidate):
+        if not os.path.exists(candidate):
+            continue
+        try:
+            ImageFont.truetype(candidate, size=24)
             return candidate
+        except Exception:
+            continue
     return None
 
 
