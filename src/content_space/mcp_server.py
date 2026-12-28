@@ -206,6 +206,8 @@ def _build_bounded_tool_result(
                 if _measure_result_bytes(result) <= max_bytes:
                     return result
 
+    if isinstance(trimmed.get("asset"), dict):
+        _strip_assets_data_urls([trimmed["asset"]])
     if isinstance(trimmed.get("artifact"), dict):
         _strip_asset_inline_previews(trimmed["artifact"])
     if isinstance(trimmed.get("content_ir"), dict):
@@ -386,6 +388,9 @@ def create_mcp_server(
         video_aspect_ratio: str = "16:9",
         approved_high_cost: bool = False,
         allow_live_api: bool = False,
+        source_assets: list[dict[str, Any]] | None = None,
+        antigravity_model: str | None = None,
+        thinking_level: str | None = None,
     ) -> CallToolResult:
         try:
             payload = await svc.cs_adapt_content(
@@ -398,6 +403,9 @@ def create_mcp_server(
                 video_aspect_ratio=video_aspect_ratio,
                 approved_high_cost=approved_high_cost,
                 allow_live_api=allow_live_api,
+                source_assets=source_assets,
+                antigravity_model=antigravity_model,
+                thinking_level=thinking_level,
             )
             if payload.get("requires_approval"):
                 est = payload["estimate"]
@@ -514,22 +522,31 @@ def create_mcp_server(
 
     @mcp.tool(
         name="cs_update_routes",
-        title="Update Multi-Model Routes & Budget Threshold",
-        description="Apply a named cost-efficiency preset (hydrogen_saver, ultra_flash_lite, balanced, deepseek_saver, openai_mini, offline_local) or custom routing rules.",
+        title="Update Multi-Model Routes & Antigravity Model Settings",
+        description="Configure Antigravity model (Hydrogen, Helium, Neon, Carbon) + thinking intensity (low, medium, high), presets, or custom routing rules.",
     )
     async def cs_update_routes(
         routes: list[dict[str, Any]] | None = None,
         preset_name: str | None = None,
         budget_threshold_usd: float | None = None,
+        model_mode: str | None = None,
+        antigravity_model: str | None = None,
+        thinking_level: str | None = None,
     ) -> CallToolResult:
         try:
             payload = await svc.cs_update_routes(
                 routes=routes,
                 preset_name=preset_name,
                 budget_threshold_usd=budget_threshold_usd,
+                model_mode=model_mode,
+                antigravity_model=antigravity_model,
+                thinking_level=thinking_level,
             )
+            mode_cfg = payload.get("model_mode_config") or {}
             summary = (
                 f"Updated {len(payload['routes'])} model route(s); "
+                f"mode={mode_cfg.get('mode', 'antigravity')} ({mode_cfg.get('model', 'gemini-4-hydrogen')} / "
+                f"{mode_cfg.get('thinking_level', 'medium')}); "
                 f"budget_threshold_usd=${payload['budget_threshold_usd']:.2f}."
             )
             return _build_bounded_tool_result(summary, payload, svc.settings)
@@ -658,6 +675,66 @@ def create_mcp_server(
                 f"Platform feed ({label}): {len(payload['artifacts'])} artifacts, "
                 f"{len(payload['post_activities'])} post activities, "
                 f"{len(payload['curated_feedback'])} curated feedback items."
+            )
+            return _build_bounded_tool_result(summary, payload, svc.settings)
+        except Exception as exc:
+            return _error_tool_result(exc, svc.settings)
+
+    @mcp.tool(
+        name="cs_polish_content",
+        title="AI Polish Creator Content",
+        description="Polish creator text, image-text copy, or video script using the selected Antigravity model and thinking intensity.",
+    )
+    async def cs_polish_content(
+        raw_text: str,
+        title: str = "",
+        content_kind: str = "text",
+        style: str = "natural",
+        model: str | None = None,
+        thinking_level: str | None = None,
+        allow_live_api: bool = True,
+    ) -> CallToolResult:
+        try:
+            payload = await svc.cs_polish_content(
+                raw_text=raw_text,
+                title=title,
+                content_kind=content_kind,
+                style=style,
+                model=model,
+                thinking_level=thinking_level,
+                allow_live_api=allow_live_api,
+            )
+            summary = (
+                f"AI polished '{payload['polished_title']}' via {payload['model_used']} "
+                f"(thinking={payload['thinking_level']}): {payload['summary_note']}"
+            )
+            return _build_bounded_tool_result(summary, payload, svc.settings)
+        except Exception as exc:
+            return _error_tool_result(exc, svc.settings)
+
+    @mcp.tool(
+        name="cs_stage_media",
+        title="Stage Uploaded Creator Media Asset",
+        description="Validate, decode, and stage an uploaded image, video, or audio asset for multi-platform content adaptation.",
+    )
+    async def cs_stage_media(
+        filename: str,
+        mime_type: str = "application/octet-stream",
+        data_base64: str = "",
+        kind: str | None = None,
+        caption: str = "",
+    ) -> CallToolResult:
+        try:
+            payload = await svc.cs_stage_media(
+                filename=filename,
+                mime_type=mime_type,
+                data_base64=data_base64,
+                kind=kind,
+                caption=caption,
+            )
+            asset = payload["asset"]
+            summary = (
+                f"Staged {asset['kind']} asset '{asset['id']}' ({asset['mime_type']}) -> {asset['path']}."
             )
             return _build_bounded_tool_result(summary, payload, svc.settings)
         except Exception as exc:

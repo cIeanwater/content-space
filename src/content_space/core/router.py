@@ -106,6 +106,24 @@ SUPPORTED_MODELS_CATALOG: list[dict[str, Any]] = [
         "summary": "Higher-depth balanced option for nuanced cross-platform rewriting and persona replies.",
     },
     {
+        "provider": "gemini",
+        "model": "gemini-4-neon",
+        "tier": "frontier_fast",
+        "input_per_1m_usd": 1.25,
+        "output_per_1m_usd": 5.00,
+        "recommended_for": [TaskCapability.DEEP_REWRITE.value, TaskCapability.PERSONA_REPLY.value],
+        "summary": "High-speed frontier Antigravity reasoning model for polished creator storytelling.",
+    },
+    {
+        "provider": "gemini",
+        "model": "gemini-4-carbon",
+        "tier": "frontier_deep",
+        "input_per_1m_usd": 2.00,
+        "output_per_1m_usd": 8.00,
+        "recommended_for": [TaskCapability.DEEP_REWRITE.value, TaskCapability.PERSONA_REPLY.value],
+        "summary": "Deepest Antigravity flagship reasoning model for complex architecture & editorial polish.",
+    },
+    {
         "provider": "deepseek",
         "model": "deepseek-chat",
         "tier": "ultra_saver",
@@ -155,6 +173,77 @@ SUPPORTED_MODELS_CATALOG: list[dict[str, Any]] = [
 _DEPRECATED_GEMINI_PREFIXES: tuple[str, ...] = ("gemini-1.", "gemini-2.")
 _DEPRECATED_GEMINI_EXACT: frozenset[str] = frozenset({"gemini-4-argon"})
 
+DEFAULT_MODEL_MODE_CONFIG: dict[str, str] = {
+    "mode": "antigravity",
+    "model": "gemini-4-hydrogen",
+    "thinking_level": "medium",
+}
+
+ANTIGRAVITY_MODEL_ALIASES: dict[str, str] = {
+    "carbon": "gemini-4-carbon",
+    "neon": "gemini-4-neon",
+    "helium": "gemini-helium",
+    "gemini-4-helium": "gemini-helium",
+    "hydrogen": "gemini-4-hydrogen",
+    "flash-lite": "gemini-3.5-flash-lite",
+    "flash_lite": "gemini-3.5-flash-lite",
+}
+
+VALID_ANTIGRAVITY_MODELS: frozenset[str] = frozenset(
+    {
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+    }
+)
+
+THINKING_LEVEL_UI_TO_SDK: dict[str, str] = {
+    "low": "minimal",
+    "minimal": "minimal",
+    "medium": "medium",
+    "high": "high",
+}
+
+
+def resolve_antigravity_model(model: str | None, default: str = "gemini-4-hydrogen") -> str:
+    """Resolve human-friendly Antigravity model aliases (`carbon`, `neon`, `helium`, `hydrogen`) or exact IDs."""
+    if model is None or not str(model).strip():
+        return default
+    raw = str(model).strip().lower()
+    for prefix in ("antigravity:", "antigravity/", "antigravity-", "antigravity "):
+        if raw.startswith(prefix):
+            raw = raw[len(prefix) :].strip()
+            break
+    mapped = ANTIGRAVITY_MODEL_ALIASES.get(raw, raw)
+    if mapped in VALID_ANTIGRAVITY_MODELS:
+        return mapped
+    valid_display = ", ".join(["carbon", "neon", "helium", "hydrogen", *sorted(VALID_ANTIGRAVITY_MODELS)])
+    raise ValueError(f"Unsupported Antigravity model {model!r}. Expected one of: {valid_display}")
+
+
+def normalize_thinking_level(level: str | None, default: str = "medium") -> str:
+    """Normalize thinking intensity to canonical UI config level (`low`, `medium`, or `high`)."""
+    if level is None or not str(level).strip():
+        return default
+    raw = str(level).strip().lower()
+    if raw == "minimal":
+        return "low"
+    if raw in ("low", "medium", "high"):
+        return raw
+    raise ValueError(f"Unsupported thinking_level {level!r}. Expected 'low', 'medium', or 'high'.")
+
+
+def map_thinking_level_for_sdk(level: str | None) -> str | None:
+    """Map UI thinking level to `google.genai` `generation_config.thinking_level` (`low` -> `minimal`)."""
+    if level is None or not str(level).strip():
+        return None
+    raw = str(level).strip().lower()
+    if raw not in THINKING_LEVEL_UI_TO_SDK:
+        raise ValueError(f"Unsupported thinking_level {level!r}. Expected 'low', 'medium', or 'high'.")
+    return THINKING_LEVEL_UI_TO_SDK[raw]
+
 _RE_PROTECTED_SPANS = re.compile(r"(```[\s\S]*?```|`[^`\n]+`|https?://\S+)")
 _RE_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
 _RE_CJK_TO_ASCII = re.compile(r"([\u4e00-\u9fff])([A-Za-z0-9$])")
@@ -185,6 +274,8 @@ def _infer_provider_for_model(model_name: str, default_provider: str = "gemini")
     low = model_name.strip().lower()
     if low in ("local-fallback", "local_deterministic"):
         return "local_deterministic"
+    if low in ANTIGRAVITY_MODEL_ALIASES or low in VALID_ANTIGRAVITY_MODELS:
+        return "gemini"
     if low.startswith(("gemini-", "gemma-", "lyria-", "models/genie-")):
         return "gemini"
     if low.startswith("deepseek"):
@@ -200,6 +291,8 @@ def _sanitize_model_name(provider: str, model: str) -> str:
     """Guard against retired legacy Gemini 1.x / 2.x / 4-argon model identifiers case-insensitively."""
     cleaned = model.strip()
     low = cleaned.lower()
+    if low in ANTIGRAVITY_MODEL_ALIASES:
+        return ANTIGRAVITY_MODEL_ALIASES[low]
     effective_provider = _infer_provider_for_model(cleaned, provider)
     if effective_provider == "gemini" or low.startswith("gemini-"):
         if low.startswith(_DEPRECATED_GEMINI_PREFIXES) or low in _DEPRECATED_GEMINI_EXACT:
@@ -584,9 +677,16 @@ class ModelRouter:
         settings: RuntimeSettings | None = None,
         routes: list[ModelRouteConfig] | None = None,
         store: ContentSpaceStore | None = None,
+        *,
+        thinking_level: str | None = None,
     ) -> None:
         self.settings: RuntimeSettings = settings if settings is not None else RuntimeSettings()
         self._store: ContentSpaceStore | None = store
+        self.thinking_level: str | None = (
+            normalize_thinking_level(thinking_level)
+            if (thinking_level is not None and str(thinking_level).strip())
+            else None
+        )
         self._defaults_by_capability: dict[TaskCapability, ModelRouteConfig] = {
             r.capability: r for r in default_model_routes()
         }
@@ -681,11 +781,40 @@ class ModelRouter:
             return self.settings.has_secret("OPENAI_API_KEY")
         return False
 
+    @staticmethod
+    def _model_supports_thinking_config(model_name: str) -> bool:
+        low = model_name.strip().lower()
+        if any(tok in low for tok in ("nano-banana", "-image", "-tts", "decision", "omni-")):
+            return False
+        return True
+
+    @staticmethod
+    def _should_retry_without_generation_config(exc: Exception) -> bool:
+        if isinstance(exc, TypeError):
+            return True
+        code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+        if code == 400:
+            return True
+        msg = str(exc).lower()
+        return any(
+            cue in msg
+            for cue in (
+                "400",
+                "invalid_argument",
+                "invalid argument",
+                "thinking_level",
+                "generation_config",
+                "unexpected keyword",
+                "unsupported",
+            )
+        )
+
     def _call_gemini_sync(
         self,
         model_name: str,
         prompt: str,
         system_instruction: str,
+        thinking_level: str | None = None,
     ) -> tuple[str, int, int]:
         from google import genai
 
@@ -693,15 +822,34 @@ class ModelRouter:
         if not api_key:
             raise RuntimeError("GEMINI_API_KEY is not configured")
 
+        sdk_thinking = (
+            map_thinking_level_for_sdk(thinking_level)
+            if (thinking_level and self._model_supports_thinking_config(model_name))
+            else None
+        )
+
         client: Any = None
         redacted_err: str | None = None
         try:
             client = genai.Client(api_key=api_key)
-            interaction = client.interactions.create(
-                model=model_name,
-                input=prompt,
-                system_instruction=system_instruction or None,
-            )
+            base_kwargs: dict[str, Any] = {
+                "model": model_name,
+                "input": prompt,
+                "system_instruction": system_instruction or None,
+            }
+            if sdk_thinking is not None:
+                try:
+                    interaction = client.interactions.create(
+                        **base_kwargs,
+                        generation_config={"thinking_level": sdk_thinking},
+                    )
+                except Exception as cfg_exc:
+                    if self._should_retry_without_generation_config(cfg_exc):
+                        interaction = client.interactions.create(**base_kwargs)
+                    else:
+                        raise
+            else:
+                interaction = client.interactions.create(**base_kwargs)
 
             output_text = getattr(interaction, "output_text", None)
             if not isinstance(output_text, str) or not output_text.strip():
@@ -1151,16 +1299,40 @@ class ModelRouter:
         platform: PlatformId | None = None,
         allow_live_api: bool = True,
         fallback_fn: Callable[[str], str] | None = None,
+        *,
+        model: str | None = None,
+        thinking_level: str | None = None,
     ) -> tuple[str, str, float]:
         """Generate text via the configured model route with cross-provider failover & offline fallback.
 
         Returns `(output_text, model_used, actual_cost_usd)`.
         """
         route = self.resolve_route(capability, platform)
-        primary_provider = route.provider.strip().lower()
+        effective_thinking = (
+            normalize_thinking_level(thinking_level)
+            if (thinking_level is not None and str(thinking_level).strip())
+            else self.thinking_level
+        )
+
+        if model is not None and str(model).strip():
+            raw_override = str(model).strip()
+            low_override = raw_override.lower()
+            if (
+                low_override in ANTIGRAVITY_MODEL_ALIASES
+                or low_override in VALID_ANTIGRAVITY_MODELS
+                or low_override.startswith(("antigravity:", "antigravity/", "antigravity-", "antigravity "))
+            ):
+                primary_model = resolve_antigravity_model(raw_override)
+                primary_provider = "gemini"
+            else:
+                primary_provider = _infer_provider_for_model(raw_override, route.provider)
+                primary_model = _sanitize_model_name(primary_provider, raw_override)
+        else:
+            primary_provider = route.provider.strip().lower()
+            primary_model = route.model
 
         if allow_live_api and primary_provider != "local_deterministic":
-            candidates: list[tuple[str, str]] = [(primary_provider, route.model)]
+            candidates: list[tuple[str, str]] = [(primary_provider, primary_model)]
             if route.fallback_model:
                 fb_provider = _infer_provider_for_model(route.fallback_model, primary_provider)
                 fb_pair = (fb_provider, route.fallback_model)
@@ -1172,12 +1344,21 @@ class ModelRouter:
                     continue
                 try:
                     if cand_provider == "gemini":
-                        text, in_tok, out_tok = await asyncio.to_thread(
-                            self._call_gemini_sync,
-                            cand_model,
-                            prompt,
-                            system_instruction,
-                        )
+                        if effective_thinking is not None:
+                            text, in_tok, out_tok = await asyncio.to_thread(
+                                self._call_gemini_sync,
+                                cand_model,
+                                prompt,
+                                system_instruction,
+                                effective_thinking,
+                            )
+                        else:
+                            text, in_tok, out_tok = await asyncio.to_thread(
+                                self._call_gemini_sync,
+                                cand_model,
+                                prompt,
+                                system_instruction,
+                            )
                     elif cand_provider in ("openai", "openai_compat", "deepseek"):
                         text, in_tok, out_tok = await self._call_openai_compatible(
                             provider=cand_provider,
@@ -1202,4 +1383,4 @@ class ModelRouter:
                 capability=capability,
                 platform=platform,
             )
-        return output_text, f"{route.model} (local-fallback)", 0.0
+        return output_text, f"{primary_model} (local-fallback)", 0.0

@@ -13,8 +13,12 @@ Wires together `RuntimeSettings`, `ContentSpaceStore`, `ModelRouter`, `CostEstim
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 from collections.abc import Coroutine, Generator, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+import io
+import json
 import math
 from pathlib import Path
 import re
@@ -22,6 +26,7 @@ import threading
 from typing import Any
 from urllib.parse import quote, quote_plus
 
+from PIL import Image, ImageOps
 from pydantic import ValidationError
 
 from content_space.contracts import (
@@ -32,6 +37,7 @@ from content_space.contracts import (
     CommentItem,
     CommentPriority,
     ConnectorMode,
+    MediaAsset,
     Modality,
     ModelRouteConfig,
     PlatformId,
@@ -49,6 +55,12 @@ from content_space.core import (
     RuntimeSettings,
     redact_secrets,
 )
+from content_space.core.router import (
+    DEFAULT_MODEL_MODE_CONFIG,
+    normalize_thinking_level,
+    polish_cjk_typography,
+    resolve_antigravity_model,
+)
 from content_space.engagement import (
     InteractionTriageEngine,
     PersonaRegistry,
@@ -58,6 +70,7 @@ from content_space.engagement import (
     x_weighted_length,
 )
 from content_space.pipeline import ContentIRParser, CrossModalOrchestrator
+from content_space.pipeline.visual_renderer import ASSET_PREVIEW_MAX_BYTES, encode_preview_data_url
 from content_space.platforms import (
     PLATFORM_STUDIO_URLS,
     ExternalMCPBridgeConfig,
@@ -640,8 +653,433 @@ def _coerce_video_tier(value: VideoTier | str | None) -> VideoTier:
     return VideoTier(str(value).strip().lower())
 
 
+MAX_STAGE_MEDIA_BYTES: int = 50 * 1024 * 1024  # 50 MiB decoded file cap
+_MAX_STAGE_BASE64_CHARS: int = ((MAX_STAGE_MEDIA_BYTES + 2) // 3) * 4 + 64
+
+_SAFE_UPLOAD_EXTENSIONS: dict[str, tuple[str, str]] = {
+    "png": ("image", "image/png"),
+    "jpg": ("image", "image/jpeg"),
+    "jpeg": ("image", "image/jpeg"),
+    "webp": ("image", "image/webp"),
+    "gif": ("image", "image/gif"),
+    "mp4": ("video", "video/mp4"),
+    "mov": ("video", "video/quicktime"),
+    "webm": ("video", "video/webm"),
+    "wav": ("audio", "audio/wav"),
+    "mp3": ("audio", "audio/mpeg"),
+}
+
+_WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+_FORBIDDEN_ASSET_NAMES: frozenset[str] = frozenset(
+    {
+        "content_space.db",
+        "content_space.db-wal",
+        "content_space.db-shm",
+        "content_space.db-journal",
+        "external_mcp_bridges.json",
+        "personas.json",
+    }
+)
+
+_FORBIDDEN_ASSET_SUFFIXES: tuple[str, ...] = (
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".key",
+    ".pem",
+    ".pfx",
+    ".p12",
+)
+
+_DATA_BASE64_PREFIX_RE = re.compile(r"^data:([^;,]+)?(?:;[^,]*)?;base64,", re.IGNORECASE)
+_POLISH_CJK_DETECT_RE = re.compile(r"[\u4e00-\u9fff]")
+
+_POLISH_KIND_ALIASES: dict[str, str] = {
+    "text": "text",
+    "article": "text",
+    "article_markdown": "text",
+    "rich_html": "text",
+    "micro_post_thread": "text",
+    "image_text": "image_text",
+    "visual_cards": "image_text",
+    "cards": "image_text",
+    "video": "video",
+    "video_landscape": "video",
+    "video_short": "video",
+}
+
+_VALID_POLISH_STYLES: frozenset[str] = frozenset(
+    {"natural", "engaging", "professional", "expand"}
+)
+
+
+def _normalize_model_mode(mode: str | None, default: str = "antigravity") -> str:
+    if mode is None or not str(mode).strip():
+        return default
+    low = str(mode).strip().lower()
+    if low == "antigravity":
+        return "antigravity"
+    if low in ("custom", "custom_api", "external", "api"):
+        return "custom"
+    raise ValueError(f"Unsupported model_mode {mode!r}; expected 'antigravity' or 'custom'.")
+
+
+def _normalize_polish_content_kind(content_kind: str | None) -> str:
+    if content_kind is None or not str(content_kind).strip():
+        return "text"
+    low = str(content_kind).strip().lower()
+    if low in _POLISH_KIND_ALIASES:
+        return _POLISH_KIND_ALIASES[low]
+    raise ValueError(
+        f"Unsupported content_kind {content_kind!r}; expected 'text', 'image_text', or 'video'."
+    )
+
+
+def _normalize_polish_style(style: str | None) -> str:
+    if style is None or not str(style).strip():
+        return "natural"
+    low = str(style).strip().lower()
+    if low in _VALID_POLISH_STYLES:
+        return low
+    raise ValueError(
+        f"Unsupported polish style {style!r}; expected 'natural', 'engaging', 'professional', or 'expand'."
+    )
+
+
+def _sanitize_upload_filename(raw_filename: str) -> tuple[str, str]:
+    """Validate extension and return `(safe_filename, lower_ext_without_dot)`."""
+    cleaned_raw = (raw_filename or "").strip().replace("\\", "/")
+    base_name = cleaned_raw.rsplit("/", 1)[-1].strip()
+    if not base_name or "." not in base_name:
+        valid_exts = ", ".join(sorted(_SAFE_UPLOAD_EXTENSIONS.keys()))
+        raise ValueError(f"Filename must include a supported media extension ({valid_exts}).")
+
+    stem, ext = base_name.rsplit(".", 1)
+    ext_low = ext.strip().lower()
+    if ext_low not in _SAFE_UPLOAD_EXTENSIONS:
+        valid_exts = ", ".join(sorted(_SAFE_UPLOAD_EXTENSIONS.keys()))
+        raise ValueError(
+            f"Unsupported media extension '.{ext_low}'. Allowed extensions: {valid_exts}."
+        )
+
+    safe_stem = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "_", stem).strip("._-")
+    if not safe_stem or safe_stem.upper() in _WINDOWS_RESERVED_STEMS:
+        safe_stem = "media"
+    safe_stem = safe_stem[:64].rstrip("._-") or "media"
+    return f"{safe_stem}.{ext_low}", ext_low
+
+
+def _is_forbidden_source_asset_path(path_str: str) -> bool:
+    cleaned = (path_str or "").strip()
+    if not cleaned:
+        return True
+    norm = cleaned.replace("\\", "/")
+    parts = [seg for seg in norm.split("/") if seg]
+    if any(seg == ".." for seg in parts):
+        return True
+    low_name = parts[-1].lower() if parts else ""
+    if low_name in _FORBIDDEN_ASSET_NAMES:
+        return True
+    if low_name == ".env" or low_name.startswith(".env."):
+        return True
+    if "credentials" in low_name or "secret" in low_name:
+        return True
+    if any(low_name.endswith(sfx) for sfx in _FORBIDDEN_ASSET_SUFFIXES):
+        return True
+    for seg in parts:
+        low_seg = seg.lower()
+        if low_seg == ".env" or low_seg.startswith(".env."):
+            return True
+    return False
+
+
+def _normalize_cjk_punctuation_and_paragraphs(text: str) -> str:
+    """Clean CJK punctuation spacing/half-width commas and split dense paragraphs into breathable blocks."""
+    base = polish_cjk_typography((text or "").replace("\r\n", "\n").strip())
+    if not base:
+        return ""
+    is_cjk = bool(_POLISH_CJK_DETECT_RE.search(base))
+    if is_cjk:
+        base = re.sub(r"([\u4e00-\u9fff])\s*,\s*(?=[\u4e00-\u9fff])", r"\1，", base)
+        base = re.sub(r"([\u4e00-\u9fff])\s*;\s*(?=[\u4e00-\u9fff])", r"\1；", base)
+        base = re.sub(r"\.{3,}", "……", base)
+        base = re.sub(r"[!！]{2,}", "！", base)
+        base = re.sub(r"[?？]{2,}", "？", base)
+
+    blocks = [blk.strip() for blk in re.split(r"\n{2,}", base) if blk.strip()]
+    out_blocks: list[str] = []
+    for blk in blocks:
+        if blk.startswith("```") or "\n" in blk or len(blk) <= 115:
+            out_blocks.append(blk)
+            continue
+        sentences = [s.strip() for s in re.split(r"(?<=[。！？!?])\s*", blk) if s.strip()]
+        if len(sentences) >= 3:
+            mid = max(1, (len(sentences) + 1) // 2)
+            out_blocks.append("".join(sentences[:mid]) if is_cjk else " ".join(sentences[:mid]))
+            out_blocks.append("".join(sentences[mid:]) if is_cjk else " ".join(sentences[mid:]))
+        else:
+            out_blocks.append(blk)
+
+    joined = "\n\n".join(out_blocks).strip()
+    if is_cjk and joined and not joined.endswith("```") and joined[-1] not in "。！？…~～）)】」』\"'":
+        joined += "。"
+    return polish_cjk_typography(joined)
+
+
+def _derive_editorial_title(raw_title: str, polished_body: str, content_kind: str, style: str) -> str:
+    clean_t = polish_cjk_typography(re.sub(r"^#+\s*", "", (raw_title or "").strip())).strip(" 。.，,；;")
+    is_cjk = bool(_POLISH_CJK_DETECT_RE.search(clean_t + polished_body))
+
+    if not clean_t:
+        first_line = next(
+            (
+                re.sub(r"^(?:#+\s*|[-*•✦\d.)\s]+)", "", ln).strip()
+                for ln in polished_body.splitlines()
+                if ln.strip() and not ln.strip().startswith("```")
+            ),
+            "",
+        )
+        first_clause = re.split(r"[。！？!?\n；;]", first_line)[0].strip()
+        first_clause = re.sub(r"^(?:今天想聊聊|最近发现|分享一下|其实|关于)\s*", "", first_clause).strip(" ，,：:")
+        if len(first_clause) > 26:
+            clauses = [c.strip() for c in re.split(r"[，,]", first_clause) if c.strip()]
+            first_clause = clauses[0][:26] if clauses else first_clause[:26]
+        clean_t = first_clause or ("创作灵感随笔" if is_cjk else "Creator Note")
+
+    if not is_cjk:
+        if style == "engaging" and "?" not in clean_t and "!" not in clean_t and len(clean_t) <= 56:
+            return f"{clean_t}: What Really Matters"
+        if style == "expand" and ":" not in clean_t and len(clean_t) <= 52:
+            return f"{clean_t} — Deep Dive & Practical Guide"
+        return clean_t[:80]
+
+    if style == "engaging":
+        if content_kind == "video" and "：" not in clean_t and "？" not in clean_t and len(clean_t) <= 22:
+            return f"{clean_t}：3 个让人眼前一亮的关键细节"
+        if content_kind == "image_text" and len(clean_t) <= 18 and "｜" not in clean_t and "：" not in clean_t:
+            return f"{clean_t}｜建议收藏的实用梳理"
+        if len(clean_t) <= 20 and "：" not in clean_t and "？" not in clean_t and "！" not in clean_t:
+            return f"{clean_t}：真正拉开差距的核心细节"
+    elif style == "professional":
+        clean_t = re.sub(r"[~～!！]+$", "", clean_t).strip()
+        if len(clean_t) <= 18 and "：" not in clean_t and "｜" not in clean_t:
+            return f"{clean_t}：核心逻辑与实践判断"
+    elif style == "expand":
+        if len(clean_t) <= 20 and "：" not in clean_t and "｜" not in clean_t:
+            return f"{clean_t}：底层脉络与落地指南"
+
+    return clean_t[:64]
+
+
+def _build_editorial_polish_fallback(
+    *,
+    title: str,
+    raw_text: str,
+    content_kind: str,
+    style: str,
+) -> tuple[str, str, str]:
+    """High-quality Chinese/bilingual editorial polish fallback without any debug banners."""
+    normalized_body = _normalize_cjk_punctuation_and_paragraphs(raw_text)
+    is_cjk = bool(_POLISH_CJK_DETECT_RE.search(title + normalized_body))
+    polished_title = _derive_editorial_title(title, normalized_body, content_kind, style)
+
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", normalized_body) if p.strip()]
+    sentences = [
+        re.sub(r"^[-*•\d.)\s]+", "", s).strip()
+        for s in re.split(r"(?<=[。！？!?])\s*|\n+", normalized_body)
+        if re.sub(r"^[-*•\d.)\s]+", "", s).strip() and not s.strip().startswith("```")
+    ]
+    lead_point = sentences[0] if sentences else polished_title
+    rest_points = sentences[1:]
+
+    style_labels = {
+        "natural": "自然流畅",
+        "engaging": "网感吸睛",
+        "professional": "专业精炼",
+        "expand": "扩写丰富",
+    }
+    kind_labels = {
+        "text": "文字观点",
+        "image_text": "图文笔记",
+        "video": "视频口播脚本",
+    }
+
+    if not is_cjk:
+        if content_kind == "video":
+            hook_line = f"Here is the one shift worth paying attention to: {lead_point}"
+            beats = "\n\n".join(rest_points) if rest_points else normalized_body
+            closing = "If this resonated with your workflow, share how you approach it in the comments."
+            final_text = f"{hook_line}\n\n{beats}\n\n{closing}".strip()
+        elif style == "engaging":
+            final_text = f"{normalized_body}\n\nWhat has been your biggest takeaway on this? Let's discuss."
+        elif style == "expand" and len(sentences) <= 3:
+            final_text = (
+                f"{normalized_body}\n\n"
+                f"In practice, focusing on {polished_title.lower()} turns scattered ideas into a repeatable workflow with clear leverage."
+            )
+        else:
+            final_text = normalized_body
+        note = f"已按「{style_labels[style]}」与{kind_labels[content_kind]}节奏优化句式结构与可读性。"
+        return polished_title, final_text, note
+
+    if content_kind == "video":
+        clean_lead = lead_point.rstrip("。！？")
+        if style == "engaging":
+            opening = f"先抛一个很多人容易忽略的真相：{clean_lead}。"
+        elif style == "professional":
+            opening = f"今天我们直接拆解一个核心判断：{clean_lead}。"
+        else:
+            opening = f"这期想和你聊一个很实在的观察：{clean_lead}。"
+
+        spoken_beats: list[str] = []
+        source_beats = rest_points if rest_points else ([paragraphs[0]] if len(paragraphs) > 1 else [])
+        for beat in source_beats:
+            short_clauses = [c.strip() for c in re.split(r"[；;]", beat) if c.strip()]
+            for cl in short_clauses:
+                line = cl if cl[-1] in "。！？" else f"{cl}。"
+                spoken_beats.append(line)
+
+        if style == "expand" and len(spoken_beats) < 2:
+            spoken_beats.append(
+                f"把它放到实际场景里看，围绕「{polished_title.split('：')[0]}」最关键的一步，就是先把核心主线立住，再用具体细节支撑判断。"
+            )
+            spoken_beats.append("这样不仅表达更有记忆点，观众在短短几十秒内也能立刻抓住重点。")
+
+        closing = (
+            "你平时遇到类似场景会怎么处理？欢迎在弹幕和评论区聊聊你的做法。"
+            if style in ("engaging", "expand")
+            else "以上就是本期的核心拆解，我们下期继续聊。"
+        )
+        parts = [opening, *spoken_beats, closing]
+        final_text = polish_cjk_typography("\n\n".join(dict.fromkeys(p for p in parts if p)))
+        note = f"已按「{style_labels[style]}」改写为适合视频口播的短句气口，强化开场抓手与收尾互动。"
+        return polished_title, final_text, note
+
+    if content_kind == "image_text":
+        clean_lead = lead_point.rstrip("。！？")
+        intro = (
+            f"✨ 一句话划重点：{clean_lead}。"
+            if style == "engaging"
+            else f"{clean_lead}。"
+        )
+        bullet_items = rest_points if rest_points else [
+            f"先抓核心矛盾：围绕「{polished_title.split('｜')[0].split('：')[0]}」明确最关键的一条主线。",
+            "再做结构化拆解：把复杂经验提炼成一眼能看懂的要点卡片。",
+        ]
+        marker = "✦" if style in ("engaging", "expand") else "•"
+        formatted_bullets = "\n".join(
+            f"{marker} {pt if pt[-1] in '。！？' else pt + '。'}"
+            for pt in bullet_items[:5]
+        )
+        outro = (
+            "你在实际操作中最常卡在哪一步？欢迎留言一起交流。"
+            if style in ("engaging", "expand")
+            else "把核心步骤理顺之后，整体表达和执行都会轻松很多。"
+        )
+        body_sections = [intro, formatted_bullets]
+        if style == "expand" and len(bullet_items) <= 2:
+            body_sections.append(
+                "延伸来看，真正好的图文内容不需要堆砌复杂术语，把每一个关键动作讲透，读者就能直接拿去复用。"
+            )
+        body_sections.append(outro)
+        final_text = polish_cjk_typography("\n\n".join(s for s in body_sections if s))
+        note = f"已按「{style_labels[style]}」优化图文分段留白与重点提炼，方便读者快速扫读收藏。"
+        return polished_title, final_text, note
+
+    # content_kind == "text"
+    if style == "natural":
+        final_text = normalized_body
+        note = "已梳理句子衔接、中英混排间距与段落呼吸感，保留原意的同时让阅读更顺滑自然。"
+    elif style == "engaging":
+        clean_lead = lead_point.rstrip("。！？")
+        if len(paragraphs) == 1 and len(sentences) >= 2:
+            rest_joined = "\n\n".join(
+                s if s[-1] in "。！？" else f"{s}。"
+                for s in rest_points
+            )
+            core = f"{clean_lead}。\n\n{rest_joined}".strip()
+        else:
+            core = normalized_body
+        if "？" not in core[-45:] and "?" not in core[-45:]:
+            core = f"{core}\n\n对此你怎么看？欢迎在评论区聊聊你的真实体验。"
+        final_text = polish_cjk_typography(core)
+        note = "已强化开篇代入感与短段落阅读节奏，并在结尾补充自然互动提问。"
+    elif style == "professional":
+        clean_lead = lead_point.rstrip("。！？")
+        if len(sentences) >= 3 and "1." not in normalized_body and "- " not in normalized_body:
+            numbered = "\n".join(
+                f"{idx}. {pt if pt[-1] in '。！？' else pt + '。'}"
+                for idx, pt in enumerate(rest_points[:5], start=1)
+            )
+            final_text = polish_cjk_typography(f"核心判断：{clean_lead}。\n\n{numbered}")
+        else:
+            final_text = normalized_body
+        note = "已采用结论先行结构提炼核心论点，精简冗余修饰，使逻辑层次更清晰严密。"
+    else:  # style == "expand"
+        topic_short = polished_title.split("：")[0].split("｜")[0]
+        expansion_para = (
+            f"进一步展开来看，之所以「{topic_short}」值得单独拿出来讨论，是因为它直接决定了日常创作与落地执行的效率上限。"
+            "当我们把零散的直觉沉淀为清晰的方法框架，不仅能减少反复试错的摩擦成本，也能让核心观点在不同受众场景下都经得起推敲。"
+        )
+        closing_para = "归根结底，先把底层逻辑想清楚，再借力顺手的工具把表达打磨到位，往往就是最高效的破局方式。"
+        final_text = polish_cjk_typography(f"{normalized_body}\n\n{expansion_para}\n\n{closing_para}")
+        note = "已在保留原稿核心观点的基础上补充背景纵深、因果推演与收尾升华，让论述更饱满完整。"
+
+    return polished_title, final_text, note
+
+
+def _parse_llm_polish_output(
+    raw_llm_output: str,
+    *,
+    fallback_title: str,
+    fallback_text: str,
+    fallback_note: str,
+) -> tuple[str, str, str]:
+    """Parse JSON or structured LLM polish output cleanly, never leaking fences or debug prefixes."""
+    cleaned = (raw_llm_output or "").strip()
+    if not cleaned:
+        return fallback_title, fallback_text, fallback_note
+
+    # Strip optional ```json ... ``` wrapper
+    fence_match = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", cleaned, re.IGNORECASE)
+    candidate_json = fence_match.group(1).strip() if fence_match else cleaned
+
+    if "{" in candidate_json and "}" in candidate_json:
+        start = candidate_json.find("{")
+        end = candidate_json.rfind("}")
+        try:
+            parsed = json.loads(candidate_json[start : end + 1])
+            if isinstance(parsed, Mapping):
+                p_title = str(parsed.get("polished_title") or "").strip() or fallback_title
+                p_text = str(parsed.get("polished_text") or "").strip()
+                p_note = str(parsed.get("summary_note") or "").strip() or fallback_note
+                if p_text:
+                    return (
+                        polish_cjk_typography(p_title)[:80],
+                        polish_cjk_typography(p_text),
+                        polish_cjk_typography(p_note)[:160],
+                    )
+        except (ValueError, TypeError):
+            pass
+
+    return fallback_title, polish_cjk_typography(cleaned), fallback_note
+
+
 class ContentSpaceService:
-    """Unified facade orchestrating all 8 platforms, cross-modal pipelines, live sync, and 13 MCP/Web tools."""
+    """Unified facade orchestrating all 8 platforms, cross-modal pipelines, live sync, and 15 MCP/Web tools."""
 
     TOOL_NAMES: tuple[str, ...] = (
         "cs_get_dashboard",
@@ -657,6 +1095,8 @@ class ContentSpaceService:
         "cs_curate_valuable_feedback",
         "cs_send_direct_reply",
         "cs_get_platform_feed",
+        "cs_polish_content",
+        "cs_stage_media",
     )
 
     def __init__(
@@ -688,6 +1128,8 @@ class ContentSpaceService:
             self.settings.max_auto_cost_usd = float(persisted_budget)
 
         self.router = ModelRouter(settings=self.settings, store=self.store)
+        mode_cfg = self._ensure_model_mode_config()
+        self.router.thinking_level = mode_cfg["thinking_level"]
         self.cost_gate = CostEstimatorGate(settings=self.settings, router=self.router)
         self.platform_registry = PlatformRegistry(
             data_dir=self.settings.data_dir,
@@ -1019,6 +1461,127 @@ class ContentSpaceService:
         base["local_deterministic"] = True
         return base
 
+    def _get_model_mode_config(self) -> dict[str, str]:
+        raw = self.store.get_setting("model_mode_config", None)
+        cfg = dict(DEFAULT_MODEL_MODE_CONFIG)
+        if isinstance(raw, Mapping):
+            try:
+                cfg["mode"] = _normalize_model_mode(str(raw.get("mode") or "antigravity"))
+            except ValueError:
+                cfg["mode"] = DEFAULT_MODEL_MODE_CONFIG["mode"]
+            try:
+                cfg["model"] = resolve_antigravity_model(
+                    str(raw.get("model") or DEFAULT_MODEL_MODE_CONFIG["model"])
+                )
+            except ValueError:
+                cfg["model"] = DEFAULT_MODEL_MODE_CONFIG["model"]
+            try:
+                cfg["thinking_level"] = normalize_thinking_level(
+                    str(raw.get("thinking_level") or DEFAULT_MODEL_MODE_CONFIG["thinking_level"])
+                )
+            except ValueError:
+                cfg["thinking_level"] = DEFAULT_MODEL_MODE_CONFIG["thinking_level"]
+        return cfg
+
+    def _ensure_model_mode_config(self) -> dict[str, str]:
+        raw = self.store.get_setting("model_mode_config", None)
+        cfg = self._get_model_mode_config()
+        if not isinstance(raw, Mapping) or dict(raw) != cfg:
+            self.store.set_setting("model_mode_config", cfg)
+        return cfg
+
+    def _sync_antigravity_routes(self, antigravity_model: str) -> None:
+        fallback = (
+            "gemini-3.1-flash-lite"
+            if antigravity_model == "gemini-3.5-flash-lite"
+            else "gemini-3.5-flash-lite"
+        )
+        current = self.router.list_routes()
+        synced: list[ModelRouteConfig] = []
+        seen_caps: set[TaskCapability] = set()
+        for r in current:
+            item = r.model_copy(deep=True)
+            if item.platform is None and item.capability in (
+                TaskCapability.DEEP_REWRITE,
+                TaskCapability.PERSONA_REPLY,
+            ):
+                item.provider = "gemini"
+                item.model = antigravity_model
+                item.fallback_model = fallback
+                seen_caps.add(item.capability)
+            synced.append(item)
+
+        for cap in (TaskCapability.DEEP_REWRITE, TaskCapability.PERSONA_REPLY):
+            if cap not in seen_caps:
+                base_route = self.router.resolve_route(cap, None)
+                base_route.provider = "gemini"
+                base_route.model = antigravity_model
+                base_route.fallback_model = fallback
+                synced.append(base_route)
+
+        self.router.update_routes(synced)
+
+    def _validate_and_prepare_source_assets(
+        self,
+        source_assets: Iterable[dict[str, Any] | MediaAsset] | None,
+    ) -> list[MediaAsset]:
+        if source_assets is None:
+            return []
+        prepared: list[MediaAsset] = []
+        for raw_item in source_assets:
+            if isinstance(raw_item, MediaAsset):
+                asset = raw_item.model_copy(deep=True)
+            elif isinstance(raw_item, Mapping):
+                asset = MediaAsset.model_validate(dict(raw_item))
+            else:
+                raise ValueError("Each entry in source_assets must be a MediaAsset object or dict.")
+
+            if _is_forbidden_source_asset_path(asset.path):
+                raise ValueError(f"Unsafe or forbidden source_asset path: {self.settings.redact_text(asset.path)!r}")
+
+            cand = Path(asset.path)
+            if not cand.is_absolute():
+                cand = self.settings.data_dir / cand
+            try:
+                resolved = cand.resolve(strict=False)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ValueError(f"Unresolvable source_asset path: {exc}") from None
+
+            if _is_forbidden_source_asset_path(str(resolved)):
+                raise ValueError("Access to internal configuration, database, or secret files is prohibited.")
+
+            ext_low = resolved.suffix.lstrip(".").lower()
+            if ext_low and ext_low not in _SAFE_UPLOAD_EXTENSIONS:
+                valid_exts = ", ".join(sorted(_SAFE_UPLOAD_EXTENSIONS.keys()))
+                raise ValueError(
+                    f"Unsupported source_asset file extension '.{ext_low}'. Allowed: {valid_exts}."
+                )
+
+            asset.path = str(resolved)
+            asset.caption = self.settings.redact_text(asset.caption or "")
+            asset.metadata = dict(asset.metadata or {})
+
+            if asset.kind == "image" and resolved.is_file():
+                need_dims = not asset.width or not asset.height
+                need_preview = not asset.metadata.get("preview_data_url")
+                if need_dims or need_preview:
+                    try:
+                        with Image.open(resolved) as raw_im:
+                            oriented = ImageOps.exif_transpose(raw_im)
+                            w, h = oriented.size
+                            if need_dims:
+                                asset.width, asset.height = w, h
+                            if need_preview:
+                                asset.metadata["preview_data_url"] = encode_preview_data_url(
+                                    oriented,
+                                    max_bytes=ASSET_PREVIEW_MAX_BYTES,
+                                )
+                    except Exception:
+                        pass
+
+            prepared.append(asset)
+        return prepared
+
     # ------------------------------------------------------------------
     # AI Valuable Feedback Curation Engine
     # ------------------------------------------------------------------
@@ -1282,6 +1845,7 @@ class ContentSpaceService:
             "bridges": [b.model_dump(mode="json") for b in self.platform_registry.list_mcp_bridges()],
             "provider_status": self._build_provider_status(),
             "budget_threshold_usd": self.budget_threshold_usd,
+            "model_mode_config": self._get_model_mode_config(),
             "sync_status": self._get_sync_status(),
             "post_activities": self._get_post_activities(),
             "curated_feedback": curated_feedback,
@@ -1335,6 +1899,9 @@ class ContentSpaceService:
         video_aspect_ratio: str = "16:9",
         approved_high_cost: bool = False,
         allow_live_api: bool = False,
+        source_assets: list[dict[str, Any] | MediaAsset] | None = None,
+        antigravity_model: str | None = None,
+        thinking_level: str | None = None,
     ) -> dict[str, Any]:
         """Tool 3: Parse Content IR, enforce CostEstimatorGate, and adapt across target platforms."""
         if self._auto_seed:
@@ -1355,6 +1922,21 @@ class ContentSpaceService:
             raise ValueError("target_platforms must contain at least one platform.")
         resolved_tier = _coerce_video_tier(video_tier)
 
+        validated_assets = self._validate_and_prepare_source_assets(source_assets)
+        uploaded_videos = [a for a in validated_assets if a.kind == "video"]
+
+        mode_cfg = self._get_model_mode_config()
+        override_model: str | None = (
+            resolve_antigravity_model(antigravity_model)
+            if (antigravity_model is not None and str(antigravity_model).strip())
+            else None
+        )
+        effective_thinking: str = (
+            normalize_thinking_level(thinking_level)
+            if (thinking_level is not None and str(thinking_level).strip())
+            else mode_cfg["thinking_level"]
+        )
+
         clean_tags = _coerce_str_list_arg(tags)
         if clean_tags is not None:
             clean_tags = [self.settings.redact_text(t) for t in clean_tags if t]
@@ -1365,12 +1947,25 @@ class ContentSpaceService:
             source_modality=resolved_modality,
             tags=clean_tags,
         )
+        if validated_assets:
+            ir.source_assets = validated_assets
+
+        routes_for_estimate = self.router.list_routes()
+        if override_model is not None:
+            updated_est_routes: list[ModelRouteConfig] = []
+            for r in routes_for_estimate:
+                rc = r.model_copy(deep=True)
+                if rc.platform is None and rc.capability == TaskCapability.DEEP_REWRITE:
+                    rc.provider = "gemini"
+                    rc.model = override_model
+                updated_est_routes.append(rc)
+            routes_for_estimate = updated_est_routes
 
         estimate = self.cost_gate.estimate_adaptation_plan(
             ir=ir,
             target_platforms=resolved_platforms,
             video_tier=resolved_tier,
-            routes=self.router.list_routes(),
+            routes=routes_for_estimate,
             budget_threshold_usd=self.budget_threshold_usd,
         )
 
@@ -1396,21 +1991,60 @@ class ContentSpaceService:
                 capability=TaskCapability.DEEP_REWRITE,
                 platform=platform,
                 allow_live_api=True,
+                model=override_model,
+                thinking_level=effective_thinking,
             )
             return self.settings.redact_text(txt), mdl, cost
+
+        orchestrator_video_tier = (
+            VideoTier.L0_SCRIPT_BUNDLE
+            if (uploaded_videos and resolved_tier == VideoTier.L1_MOTION_SLIDES)
+            else resolved_tier
+        )
 
         out_dir = self.settings.media_dir / ir.id
         artifacts = await self.orchestrator.adapt_to_platforms(
             ir=ir,
             platforms=resolved_platforms,
             output_dir=out_dir,
-            video_tier=resolved_tier,
+            video_tier=orchestrator_video_tier,
             text_generator=_router_text_gen if allow_live_api else None,
             gemini_api_key=self.settings.get_secret("GEMINI_API_KEY") if allow_live_api else None,
             allow_live_media_api=bool(allow_live_api),
             approved_high_cost=bool(approved_high_cost),
             video_aspect_ratio=video_aspect_ratio or "16:9",
         )
+
+        if uploaded_videos:
+            for art in artifacts:
+                if art.platform in (PlatformId.BILIBILI, PlatformId.YOUTUBE):
+                    cover_asset = next((a for a in art.assets if a.kind == "image"), None)
+                    cover_preview = (
+                        str(cover_asset.metadata.get("preview_data_url") or "")
+                        if cover_asset is not None
+                        else ""
+                    )
+                    user_video_copies: list[MediaAsset] = []
+                    for idx, uv in enumerate(uploaded_videos):
+                        uv_copy = uv.model_copy(deep=True)
+                        uv_copy.metadata = dict(uv_copy.metadata or {})
+                        uv_copy.metadata["user_uploaded"] = True
+                        if idx == 0:
+                            uv_copy.metadata["role"] = "primary_video"
+                            if cover_preview and not uv_copy.metadata.get("preview_data_url"):
+                                uv_copy.metadata["preview_data_url"] = cover_preview
+                        user_video_copies.append(uv_copy)
+
+                    non_video_tail = [
+                        a
+                        for a in art.assets
+                        if a.kind != "video" and (cover_asset is None or a.id != cover_asset.id)
+                    ]
+                    art.assets = (
+                        [cover_asset, *user_video_copies, *non_video_tail]
+                        if cover_asset is not None
+                        else [*user_video_copies, *non_video_tail]
+                    )
 
         with self._state_lock:
             self.store.save_content_ir(ir)
@@ -1686,8 +2320,11 @@ class ContentSpaceService:
         routes: list[dict[str, Any] | ModelRouteConfig] | None = None,
         preset_name: str | None = None,
         budget_threshold_usd: float | None = None,
+        model_mode: str | None = None,
+        antigravity_model: str | None = None,
+        thinking_level: str | None = None,
     ) -> dict[str, Any]:
-        """Tool 8: Apply a named cost-efficiency preset or custom model route table & budget threshold."""
+        """Tool 8: Apply a named cost-efficiency preset, Antigravity model/thinking mode, or custom route table."""
         if self._auto_seed:
             await self.ensure_seeded()
 
@@ -1718,6 +2355,29 @@ class ContentSpaceService:
                 if parsed_routes:
                     self.router.update_routes(parsed_routes)
 
+            mode_cfg = self._get_model_mode_config()
+            has_mode_arg = model_mode is not None and bool(str(model_mode).strip())
+            has_ag_model_arg = antigravity_model is not None and bool(str(antigravity_model).strip())
+            has_thinking_arg = thinking_level is not None and bool(str(thinking_level).strip())
+
+            if has_mode_arg or has_ag_model_arg or has_thinking_arg:
+                if has_mode_arg:
+                    mode_cfg["mode"] = _normalize_model_mode(model_mode)
+                elif has_ag_model_arg:
+                    mode_cfg["mode"] = "antigravity"
+
+                if has_ag_model_arg:
+                    mode_cfg["model"] = resolve_antigravity_model(antigravity_model)
+
+                if has_thinking_arg:
+                    mode_cfg["thinking_level"] = normalize_thinking_level(thinking_level)
+
+                self.store.set_setting("model_mode_config", mode_cfg)
+                self.router.thinking_level = mode_cfg["thinking_level"]
+
+                if mode_cfg["mode"] == "antigravity" and (has_mode_arg or has_ag_model_arg):
+                    self._sync_antigravity_routes(mode_cfg["model"])
+
             if budget_threshold_usd is not None:
                 parsed_budget = _coerce_finite_float(
                     budget_threshold_usd,
@@ -1734,6 +2394,7 @@ class ContentSpaceService:
             {
                 "routes": current_routes,
                 "budget_threshold_usd": current_budget,
+                "model_mode_config": mode_cfg,
             }
         )
 
@@ -2294,6 +2955,210 @@ class ContentSpaceService:
             }
         )
 
+    async def cs_polish_content(
+        self,
+        raw_text: str,
+        title: str = "",
+        content_kind: str = "text",
+        style: str = "natural",
+        model: str | None = None,
+        thinking_level: str | None = None,
+        allow_live_api: bool = True,
+    ) -> dict[str, Any]:
+        """Tool 14: Polish creator draft text/title using Antigravity model & thinking intensity."""
+        clean_text = self.settings.redact_text((raw_text or "").strip())
+        clean_title = self.settings.redact_text((title or "").strip())
+        if not clean_text:
+            raise ValueError("raw_text must be non-empty for AI polish.")
+
+        resolved_kind = _normalize_polish_content_kind(content_kind)
+        resolved_style = _normalize_polish_style(style)
+
+        mode_cfg = self._get_model_mode_config()
+        if model is not None and str(model).strip():
+            resolved_model = resolve_antigravity_model(model)
+        elif mode_cfg["mode"] == "antigravity":
+            resolved_model = mode_cfg["model"]
+        else:
+            resolved_model = self.router.resolve_route(TaskCapability.DEEP_REWRITE).model
+
+        resolved_thinking = (
+            normalize_thinking_level(thinking_level)
+            if (thinking_level is not None and str(thinking_level).strip())
+            else mode_cfg["thinking_level"]
+        )
+
+        fb_title, fb_text, fb_note = _build_editorial_polish_fallback(
+            title=clean_title,
+            raw_text=clean_text,
+            content_kind=resolved_kind,
+            style=resolved_style,
+        )
+
+        style_directives = {
+            "natural": "自然流畅：去AI腔与生硬套话，改善句子衔接、标点与段落呼吸感，忠实保留作者原本语气。",
+            "engaging": "网感吸睛：强化第一句黄金钩子、信息对比度与短段落阅读节奏，结尾附一句自然真诚的互动讨论。",
+            "professional": "专业精炼：结论先行、逻辑严密、剔除冗余口水词，必要时梳理清晰的要点层次。",
+            "expand": "扩写丰富：在作者原意基础上补充具体场景细节、因果支撑与收尾升华，让表达更立体饱满。",
+        }
+        kind_directives = {
+            "text": "当前创作类型为「文字言论/观点短文」，注重思考锐度与可读性。",
+            "image_text": "当前创作类型为「图文笔记」，注重分段留白、重点提炼与视觉扫读体验。",
+            "video": "当前创作类型为「视频口播脚本」，注重口语气口、前3秒抓耳开场与自然收尾。",
+        }
+
+        system_instruction = (
+            "你是资深新媒体与创作者主编。请润色创作者原稿，严格只输出一个合法 JSON 对象（不要包裹多余解释）：\n"
+            '{"polished_title": "润色后的标题", "polished_text": "润色后的完整正文", "summary_note": "一句话说明润色亮点（36字以内）"}\n'
+            f"{kind_directives[resolved_kind]}\n"
+            f"润色风格：{style_directives[resolved_style]}"
+        )
+        user_prompt = (
+            f"原标题：{clean_title or '（未填写，请根据正文自动提炼简洁吸睛标题）'}\n\n"
+            f"原稿正文：\n{clean_text}"
+        )
+
+        sentinel_fallback = json.dumps(
+            {
+                "polished_title": fb_title,
+                "polished_text": fb_text,
+                "summary_note": fb_note,
+            },
+            ensure_ascii=False,
+        )
+
+        llm_raw, model_used, _cost = await self.router.generate_text(
+            prompt=user_prompt,
+            system_instruction=system_instruction,
+            capability=TaskCapability.DEEP_REWRITE,
+            platform=None,
+            allow_live_api=bool(allow_live_api),
+            fallback_fn=lambda _p: sentinel_fallback,
+            model=resolved_model,
+            thinking_level=resolved_thinking,
+        )
+
+        polished_title, polished_text, summary_note = _parse_llm_polish_output(
+            llm_raw,
+            fallback_title=fb_title,
+            fallback_text=fb_text,
+            fallback_note=fb_note,
+        )
+
+        return self._redact_out(
+            {
+                "polished_title": polished_title,
+                "polished_text": polished_text,
+                "summary_note": summary_note,
+                "model_used": model_used,
+                "thinking_level": resolved_thinking,
+            }
+        )
+
+    async def cs_stage_media(
+        self,
+        filename: str,
+        mime_type: str = "application/octet-stream",
+        data_base64: str = "",
+        kind: str | None = None,
+        caption: str = "",
+    ) -> dict[str, Any]:
+        """Tool 15: Validate, decode, and stage an uploaded creator image/video/audio asset into `<data_dir>/media/uploads`."""
+        safe_name, ext_low = _sanitize_upload_filename(filename)
+        ext_kind, canonical_mime = _SAFE_UPLOAD_EXTENSIONS[ext_low]
+
+        if kind is not None and str(kind).strip():
+            req_kind = str(kind).strip().lower()
+            if req_kind not in ("image", "video", "audio"):
+                raise ValueError(f"Unsupported media kind {kind!r}; expected 'image', 'video', or 'audio'.")
+            if req_kind != ext_kind:
+                raise ValueError(
+                    f"Media kind {req_kind!r} does not match file extension '.{ext_low}' ({ext_kind})."
+                )
+            resolved_kind = req_kind
+        else:
+            resolved_kind = ext_kind
+
+        raw_b64 = (data_base64 or "").strip()
+        if not raw_b64:
+            raise ValueError("data_base64 must be non-empty.")
+
+        prefix_mime: str | None = None
+        m_prefix = _DATA_BASE64_PREFIX_RE.match(raw_b64)
+        if m_prefix is not None:
+            if m_prefix.group(1):
+                prefix_mime = m_prefix.group(1).strip().lower()
+            raw_b64 = raw_b64[m_prefix.end() :].strip()
+
+        compact_b64 = re.sub(r"\s+", "", raw_b64)
+        if not compact_b64:
+            raise ValueError("Uploaded media payload is empty.")
+        if len(compact_b64) > _MAX_STAGE_BASE64_CHARS:
+            raise ValueError("Uploaded media exceeds 50 MiB limit.")
+
+        # Support URL-safe base64 variants and restore missing '=' padding cleanly
+        norm_b64 = compact_b64.replace("-", "+").replace("_", "/")
+        pad_rem = len(norm_b64) % 4
+        if pad_rem:
+            norm_b64 += "=" * (4 - pad_rem)
+
+        try:
+            decoded_bytes = base64.b64decode(norm_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"Invalid base64 media payload: {exc}") from None
+
+        if not decoded_bytes:
+            raise ValueError("Uploaded media payload is empty.")
+        if len(decoded_bytes) > MAX_STAGE_MEDIA_BYTES:
+            raise ValueError("Uploaded media exceeds 50 MiB limit.")
+
+        req_mime = (mime_type or "").strip().lower()
+        if req_mime and req_mime != "application/octet-stream" and req_mime.startswith(f"{resolved_kind}/"):
+            resolved_mime = req_mime
+        elif prefix_mime and prefix_mime.startswith(f"{resolved_kind}/"):
+            resolved_mime = prefix_mime
+        else:
+            resolved_mime = canonical_mime
+
+        width: int | None = None
+        height: int | None = None
+        meta: dict[str, Any] = {
+            "original_filename": safe_name,
+            "size_bytes": len(decoded_bytes),
+            "uploaded": True,
+        }
+
+        if resolved_kind == "image":
+            try:
+                with Image.open(io.BytesIO(decoded_bytes)) as raw_im:
+                    oriented = ImageOps.exif_transpose(raw_im)
+                    width, height = oriented.size
+                    meta["preview_data_url"] = encode_preview_data_url(
+                        oriented,
+                        max_bytes=ASSET_PREVIEW_MAX_BYTES,
+                    )
+            except Exception as exc:
+                raise ValueError(f"Invalid or corrupted image file: {exc}") from None
+
+        asset_id = new_id("asset")
+        uploads_dir = self.settings.media_dir / "uploads"
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = (uploads_dir / f"{asset_id}_{safe_name}").resolve()
+        dest_path.write_bytes(decoded_bytes)
+
+        clean_caption = self.settings.redact_text((caption or "").strip())
+        asset = MediaAsset(
+            id=asset_id,
+            kind=resolved_kind,
+            path=str(dest_path),
+            mime_type=resolved_mime,
+            width=width,
+            height=height,
+            caption=clean_caption,
+            metadata=meta,
+        )
+        return self._redact_out({"asset": asset.model_dump(mode="json")})
+
     # ------------------------------------------------------------------
     # Unified Dynamic Tool Dispatcher (MCP + FastAPI REST + CLI)
     # ------------------------------------------------------------------
@@ -2303,7 +3168,7 @@ class ContentSpaceService:
         name: str,
         arguments: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Dispatch any of the 13 `cs_*` tools (plus `open_content_space`) by name."""
+        """Dispatch any of the 15 `cs_*` tools (plus `open_content_space`) by name."""
         clean_name = (name or "").strip()
         args_dict: dict[str, Any] = dict(arguments) if arguments is not None else {}
 
@@ -2322,6 +3187,8 @@ class ContentSpaceService:
             "cs_curate_valuable_feedback": self.cs_curate_valuable_feedback,
             "cs_send_direct_reply": self.cs_send_direct_reply,
             "cs_get_platform_feed": self.cs_get_platform_feed,
+            "cs_polish_content": self.cs_polish_content,
+            "cs_stage_media": self.cs_stage_media,
         }
 
         if clean_name not in handlers:
