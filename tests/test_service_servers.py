@@ -52,6 +52,8 @@ EXPECTED_13_TOOLS: tuple[str, ...] = (
     "cs_curate_valuable_feedback",
     "cs_send_direct_reply",
     "cs_get_platform_feed",
+    "cs_polish_content",
+    "cs_stage_media",
 )
 
 EXPECTED_DASHBOARD_KEYS: set[str] = {
@@ -65,6 +67,7 @@ EXPECTED_DASHBOARD_KEYS: set[str] = {
     "bridges",
     "provider_status",
     "budget_threshold_usd",
+    "model_mode_config",
     "sync_status",
     "post_activities",
     "curated_feedback",
@@ -1218,6 +1221,33 @@ def test_mcp_stdio_client_session_e2e(tmp_path: Path) -> None:
                 feed = await _call_ok("cs_get_platform_feed", {"platform": "zhihu"})
                 assert feed["platform"] == "zhihu"
 
+                polished_stdio = await _call_ok(
+                    "cs_polish_content",
+                    {
+                        "raw_text": "用简洁的AI润色提升创作体验",
+                        "title": "极简创作",
+                        "content_kind": "text",
+                        "style": "natural",
+                        "model": "Hydrogen",
+                        "thinking_level": "medium",
+                        "allow_live_api": False,
+                    },
+                )
+                assert polished_stdio["polished_text"]
+                assert polished_stdio["thinking_level"] == "medium"
+
+                staged_stdio = await _call_ok(
+                    "cs_stage_media",
+                    {
+                        "filename": "stdio_dot.png",
+                        "mime_type": "image/png",
+                        "data_base64": base64.b64encode(_write_sample_png_bytes()).decode("ascii"),
+                        "caption": "stdio upload",
+                    },
+                )
+                assert staged_stdio["asset"]["kind"] == "image"
+                assert staged_stdio["asset"]["metadata"]["preview_data_url"].startswith("data:image/jpeg;base64,")
+
                 err_res = await session.call_tool(
                     "cs_publish_artifact",
                     arguments={"artifact_id": "art_nonexistent_stdio"},
@@ -1870,5 +1900,592 @@ def test_web_server_malformed_ipv6_host_returns_403_not_500(tmp_path: Path) -> N
                 assert resp.status_code == 403, (
                     f"Expected 403 for malformed Host {bad_headers!r}, got {resp.status_code}: {resp.text}"
                 )
+    finally:
+        svc.close()
+
+
+# =====================================================================
+# 7. Minimalist AI Creator Studio Upgrades:
+#    Antigravity Model + Thinking Level, AI Polish, Media Upload & Source Assets
+# =====================================================================
+
+
+def test_model_mode_config_antigravity_aliases_thinking_levels_and_sdk_mapping(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from content_space.contracts import TaskCapability
+
+    # 1) Default persistence in SQLite kv_settings + dashboard exposure
+    with _make_isolated_service(tmp_path, auto_seed=False) as svc:
+        dash = _run(svc.cs_get_dashboard())
+        assert dash["model_mode_config"] == {
+            "mode": "antigravity",
+            "model": "gemini-4-hydrogen",
+            "thinking_level": "medium",
+        }
+        assert svc.store.get_setting("model_mode_config") == {
+            "mode": "antigravity",
+            "model": "gemini-4-hydrogen",
+            "thinking_level": "medium",
+        }
+
+        # 2) Human-friendly aliases (Carbon / Neon / Helium / Hydrogen) + thinking_level sync routes
+        alias_cases = [
+            ("Carbon", "high", "gemini-4-carbon"),
+            ("neon", "low", "gemini-4-neon"),
+            ("Helium", "medium", "gemini-helium"),
+            ("hydrogen", "low", "gemini-4-hydrogen"),
+            ("gemini-3.5-flash-lite", "medium", "gemini-3.5-flash-lite"),
+        ]
+        for alias_in, level_in, expected_id in alias_cases:
+            res = _run(
+                svc.dispatch_tool(
+                    "cs_update_routes",
+                    {
+                        "model_mode": "antigravity",
+                        "antigravity_model": alias_in,
+                        "thinking_level": level_in,
+                    },
+                )
+            )
+            assert res["model_mode_config"] == {
+                "mode": "antigravity",
+                "model": expected_id,
+                "thinking_level": level_in,
+            }
+            by_cap = {
+                r["capability"]: r
+                for r in res["routes"]
+                if r.get("platform") is None
+            }
+            assert by_cap[TaskCapability.DEEP_REWRITE.value]["model"] == expected_id
+            assert by_cap[TaskCapability.DEEP_REWRITE.value]["provider"] == "gemini"
+            assert by_cap[TaskCapability.PERSONA_REPLY.value]["model"] == expected_id
+            assert by_cap[TaskCapability.PERSONA_REPLY.value]["provider"] == "gemini"
+
+        # Leave set to Carbon + high and verify persistence across reopen
+        _run(
+            svc.cs_update_routes(
+                model_mode="antigravity",
+                antigravity_model="Carbon",
+                thinking_level="high",
+            )
+        )
+
+        with pytest.raises(ValueError):
+            _run(svc.cs_update_routes(antigravity_model="nonexistent-quantum-99"))
+        with pytest.raises(ValueError):
+            _run(svc.cs_update_routes(thinking_level="extreme_invalid"))
+        with pytest.raises(ValueError):
+            _run(svc.cs_update_routes(model_mode="invalid_mode"))
+
+    with _make_isolated_service(tmp_path, auto_seed=False) as svc_reopened:
+        dash_reopened = _run(svc_reopened.cs_get_dashboard())
+        assert dash_reopened["model_mode_config"] == {
+            "mode": "antigravity",
+            "model": "gemini-4-carbon",
+            "thinking_level": "high",
+        }
+        assert svc_reopened.router.thinking_level == "high"
+
+    # 3) Verify google.genai SDK generation_config mapping ("low" -> "minimal", NEVER literal "low") + 400 retry
+    with _make_isolated_service(
+        tmp_path,
+        data_subdir="live_sdk_data",
+        environ={"GEMINI_API_KEY": "dummy-antigravity-sdk-test-credential"},
+        auto_seed=False,
+    ) as svc_live:
+        fake_interaction = SimpleNamespace(
+            output_text='{"polished_title": "AI 时代极简创作", "polished_text": "极简但深度。", "summary_note": "精炼句式"}',
+            usage=SimpleNamespace(total_input_tokens=200, total_output_tokens=100),
+        )
+        mock_client = MagicMock()
+        mock_client.interactions.create.return_value = fake_interaction
+
+        with patch("google.genai.Client", return_value=mock_client):
+            res_low = _run(
+                svc_live.cs_polish_content(
+                    raw_text="测试低延迟思考强度映射",
+                    model="Hydrogen",
+                    thinking_level="low",
+                    allow_live_api=True,
+                )
+            )
+            assert res_low["model_used"] == "gemini-4-hydrogen"
+            assert res_low["thinking_level"] == "low"
+            call_kwargs = mock_client.interactions.create.call_args.kwargs
+            assert call_kwargs["model"] == "gemini-4-hydrogen"
+            assert call_kwargs["generation_config"] == {"thinking_level": "minimal"}
+
+        # Simulate HTTP 400 INVALID_ARGUMENT on generation_config -> retries cleanly without generation_config
+        mock_retry_client = MagicMock()
+        mock_retry_client.interactions.create.side_effect = [
+            RuntimeError("400 INVALID_ARGUMENT: generation_config.thinking_level unsupported"),
+            fake_interaction,
+        ]
+        with patch("google.genai.Client", return_value=mock_retry_client):
+            res_retry = _run(
+                svc_live.cs_polish_content(
+                    raw_text="测试 400 自动无感降级重试",
+                    model="Carbon",
+                    thinking_level="high",
+                    allow_live_api=True,
+                )
+            )
+            assert res_retry["model_used"] == "gemini-4-carbon"
+            assert res_retry["polished_title"] == "AI 时代极简创作"
+            assert mock_retry_client.interactions.create.call_count == 2
+            first_kwargs = mock_retry_client.interactions.create.call_args_list[0].kwargs
+            second_kwargs = mock_retry_client.interactions.create.call_args_list[1].kwargs
+            assert first_kwargs["generation_config"] == {"thinking_level": "high"}
+            assert "generation_config" not in second_kwargs
+
+
+def test_cs_polish_content_offline_styles_kinds_and_web_dispatch(tmp_path: Path) -> None:
+    svc = _make_isolated_service(tmp_path, auto_seed=False)
+    app = create_web_app(service=svc)
+    raw_draft = (
+        "今天想聊聊AI时代的创作工具,其实创作者最关心的根本不是复杂的参数面板,"
+        "而是怎么把一段真诚的想法快速打磨好并分享给不同平台的读者..."
+    )
+    try:
+        for kind in ("text", "image_text", "video"):
+            for style in ("natural", "engaging", "professional", "expand"):
+                out = _run(
+                    svc.dispatch_tool(
+                        "cs_polish_content",
+                        {
+                            "raw_text": raw_draft,
+                            "title": "",
+                            "content_kind": kind,
+                            "style": style,
+                            "model": "Carbon" if style == "expand" else "Hydrogen",
+                            "thinking_level": "high" if style == "expand" else "medium",
+                            "allow_live_api": False,
+                        },
+                    )
+                )
+                assert set(out.keys()) == {
+                    "polished_title",
+                    "polished_text",
+                    "summary_note",
+                    "model_used",
+                    "thinking_level",
+                }
+                assert out["polished_title"].strip()
+                assert out["polished_text"].strip()
+                assert out["summary_note"].strip()
+                # Never wrap editorial output in ugly debug banners
+                for banned in ("[Offline", "[Local", "Target Platform:", "Capability:"):
+                    assert banned not in out["polished_text"]
+                    assert banned not in out["polished_title"]
+                # Verify CJK typography & punctuation improvement
+                assert "AI 时代" in out["polished_text"]
+                assert "..." not in out["polished_text"]
+                expected_model = "gemini-4-carbon" if style == "expand" else "gemini-4-hydrogen"
+                assert expected_model in out["model_used"]
+
+        with pytest.raises(ValueError):
+            _run(svc.cs_polish_content(raw_text="   "))
+        with pytest.raises(ValueError):
+            _run(svc.cs_polish_content(raw_text="测试", content_kind="unknown_kind"))
+        with pytest.raises(ValueError):
+            _run(svc.cs_polish_content(raw_text="测试", style="unknown_style"))
+
+        # Verify automatic Web REST exposure via POST /api/tools/cs_polish_content
+        with TestClient(app) as client:
+            resp = client.post(
+                "/api/tools/cs_polish_content",
+                json={
+                    "raw_text": "用最简洁的创作区搞定多平台分发，把注意力留给内容本身",
+                    "title": "极简创作流",
+                    "content_kind": "image_text",
+                    "style": "engaging",
+                    "model": "Neon",
+                    "thinking_level": "low",
+                    "allow_live_api": False,
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["polished_title"]
+            assert body["polished_text"]
+            assert "gemini-4-neon" in body["model_used"]
+            assert body["thinking_level"] == "low"
+    finally:
+        svc.close()
+
+
+def test_stage_media_and_web_upload_multipart_json_and_media_streaming(tmp_path: Path) -> None:
+    from PIL import Image
+    import io
+
+    svc = _make_isolated_service(tmp_path, auto_seed=False)
+    app = create_web_app(service=svc)
+
+    # Create a real 320x240 RGB PNG image in memory
+    img_buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (42, 120, 210)).save(img_buf, format="PNG")
+    png_bytes = img_buf.getvalue()
+    data_url_b64 = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+
+    # Sample synthetic MP4 & MOV video payloads
+    fake_mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"\x00" * 256)
+
+    try:
+        # 1) Direct cs_stage_media with data:...;base64, prefix
+        staged_img_res = _run(
+            svc.dispatch_tool(
+                "cs_stage_media",
+                {
+                    "filename": "../unsafe_dir/我的封面 01.PNG",
+                    "mime_type": "application/octet-stream",
+                    "data_base64": data_url_b64,
+                    "caption": "实拍桌面创作封面",
+                },
+            )
+        )
+        img_asset = staged_img_res["asset"]
+        assert img_asset["kind"] == "image"
+        assert img_asset["mime_type"] == "image/png"
+        assert img_asset["width"] == 320
+        assert img_asset["height"] == 240
+        assert img_asset["caption"] == "实拍桌面创作封面"
+        assert img_asset["metadata"]["preview_data_url"].startswith("data:image/jpeg;base64,")
+        saved_img_path = Path(img_asset["path"])
+        assert saved_img_path.is_file()
+        assert saved_img_path.parent == (svc.settings.data_dir / "media" / "uploads").resolve()
+        assert saved_img_path.name.startswith(f"{img_asset['id']}_")
+
+        # Reject unsafe extensions, mismatched kind, empty data, corrupt images
+        for bad_ext_name in ("evil.exe", "script.py", "page.html", ".env", "db.sqlite"):
+            with pytest.raises(ValueError):
+                _run(
+                    svc.cs_stage_media(
+                        filename=bad_ext_name,
+                        data_base64=base64.b64encode(b"test").decode("ascii"),
+                    )
+                )
+        with pytest.raises(ValueError):
+            _run(
+                svc.cs_stage_media(
+                    filename="clip.mp4",
+                    kind="image",
+                    data_base64=base64.b64encode(fake_mp4_bytes).decode("ascii"),
+                )
+            )
+        with pytest.raises(ValueError):
+            _run(
+                svc.cs_stage_media(
+                    filename="broken.png",
+                    data_base64=base64.b64encode(b"not-an-image").decode("ascii"),
+                )
+            )
+
+        # 2) POST /api/upload via multipart/form-data AND JSON + CSRF guard + GET /api/media 200/206
+        with TestClient(app) as client:
+            # Cross-site CSRF must be blocked with 403
+            r_csrf = client.post(
+                "/api/upload",
+                json={"filename": "a.png", "data_base64": data_url_b64},
+                headers={"Sec-Fetch-Site": "cross-site"},
+            )
+            assert r_csrf.status_code == 403
+
+            # Multipart image upload
+            r_multi = client.post(
+                "/api/upload",
+                files={"file": ("studio_shot.png", png_bytes, "image/png")},
+                data={"caption": "Multipart 上传配图"},
+            )
+            assert r_multi.status_code == 200, r_multi.text
+            multi_asset = r_multi.json()["asset"]
+            assert multi_asset["kind"] == "image"
+            assert multi_asset["width"] == 320 and multi_asset["height"] == 240
+            assert multi_asset["caption"] == "Multipart 上传配图"
+            assert multi_asset["metadata"]["preview_data_url"].startswith("data:image/jpeg;base64,")
+
+            # JSON video upload (.mp4 and .mov)
+            r_vid = client.post(
+                "/api/upload",
+                json={
+                    "filename": "creator_vlog.mp4",
+                    "mime_type": "video/mp4",
+                    "data_base64": base64.b64encode(fake_mp4_bytes).decode("ascii"),
+                    "caption": "原创实拍口播视频",
+                },
+            )
+            assert r_vid.status_code == 200, r_vid.text
+            vid_asset = r_vid.json()["asset"]
+            assert vid_asset["kind"] == "video"
+            assert vid_asset["mime_type"] == "video/mp4"
+            assert Path(vid_asset["path"]).is_file()
+
+            r_mov = client.post(
+                "/api/upload",
+                files={"file": ("camera_clip.mov", fake_mp4_bytes, "video/quicktime")},
+            )
+            assert r_mov.status_code == 200, r_mov.text
+            mov_asset = r_mov.json()["asset"]
+
+            # Serve uploaded image & videos via GET /api/media?path=... (HTTP 200 + HTTP 206 Partial Content)
+            r_serve_img = client.get("/api/media", params={"path": multi_asset["path"]})
+            assert r_serve_img.status_code == 200
+            assert r_serve_img.headers["content-type"].startswith("image/png")
+            assert r_serve_img.content == png_bytes
+
+            r_serve_vid_200 = client.get("/api/media", params={"path": vid_asset["path"]})
+            assert r_serve_vid_200.status_code == 200
+            assert r_serve_vid_200.headers["content-type"].startswith("video/mp4")
+
+            r_serve_vid_206 = client.get(
+                "/api/media",
+                params={"path": vid_asset["path"]},
+                headers={"Range": "bytes=0-15"},
+            )
+            assert r_serve_vid_206.status_code == 206
+            assert len(r_serve_vid_206.content) == 16
+            assert r_serve_vid_206.content == fake_mp4_bytes[:16]
+
+            r_serve_mov = client.get("/api/media", params={"path": mov_asset["path"]})
+            assert r_serve_mov.status_code == 200
+            assert r_serve_mov.headers["content-type"].startswith("video/quicktime")
+    finally:
+        svc.close()
+
+
+def test_adapt_content_with_uploaded_image_and_video_source_assets(tmp_path: Path) -> None:
+    from PIL import Image
+    import io
+
+    with _make_isolated_service(tmp_path, auto_seed=False) as svc:
+        img_buf = io.BytesIO()
+        Image.new("RGB", (640, 480), (217, 93, 57)).save(img_buf, format="PNG")
+        staged_img = _run(
+            svc.cs_stage_media(
+                filename="hero_photo.png",
+                data_base64=base64.b64encode(img_buf.getvalue()).decode("ascii"),
+                caption="工作流实拍图",
+            )
+        )["asset"]
+
+        fake_video_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"\x11" * 512)
+        staged_vid = _run(
+            svc.cs_stage_media(
+                filename="my_studio_vlog.mp4",
+                data_base64=base64.b64encode(fake_video_bytes).decode("ascii"),
+                caption="创作者原片 MP4",
+            )
+        )["asset"]
+
+        # 1) Image + Video source_assets distributed across video platforms + visual/article/podcast platforms
+        adapted = _run(
+            svc.dispatch_tool(
+                "cs_adapt_content",
+                {
+                    "title": "极简 AI 创作者工作台实测",
+                    "raw_text": (
+                        "## 一、把复杂留给底层，把简洁留给创作\n\n"
+                        "上传一段视频或几张配图，润色后一键生成八大平台原生预览。\n\n"
+                        "## 二、多平台原生格式直出\n\n"
+                        "B 站与 YouTube 直接复用原片并配好封面与章节，小红书自动排版 3:4 图卡。"
+                    ),
+                    "target_platforms": [
+                        "bilibili",
+                        "youtube",
+                        "xiaohongshu",
+                        "wechat_mp",
+                        "zhihu",
+                        "xiaoyuzhou",
+                    ],
+                    "tags": ["AI创作", "极简工作流"],
+                    "source_assets": [staged_img, staged_vid],
+                    "antigravity_model": "Carbon",
+                    "thinking_level": "high",
+                    "allow_live_api": False,
+                },
+            )
+        )
+
+        assert adapted["requires_approval"] is False
+        ir_out = adapted["content_ir"]
+        assert len(ir_out["source_assets"]) == 2
+        assert {a["id"] for a in ir_out["source_assets"]} == {staged_img["id"], staged_vid["id"]}
+
+        arts_by_plat = {a["platform"]: a for a in adapted["artifacts"]}
+        assert set(arts_by_plat.keys()) == {
+            "bilibili",
+            "youtube",
+            "xiaohongshu",
+            "wechat_mp",
+            "zhihu",
+            "xiaoyuzhou",
+        }
+
+        # Video platforms (bilibili & youtube) MUST carry user's uploaded video as primary video asset
+        # while still generating covers, 00:00 chapters, and adapted titles!
+        for vplat in ("bilibili", "youtube"):
+            vart = arts_by_plat[vplat]
+            assert vart["validation_passed"] is True, f"{vplat} warnings: {vart['validation_warnings']}"
+            assert vart["title"]
+            assert "00:00" in vart["show_notes"]
+            cover_assets = [a for a in vart["assets"] if a["kind"] == "image"]
+            video_assets = [a for a in vart["assets"] if a["kind"] == "video"]
+            assert len(cover_assets) >= 1
+            assert Path(cover_assets[0]["path"]).is_file()
+            assert len(video_assets) >= 1
+            primary_vid = video_assets[0]
+            assert primary_vid["id"] == staged_vid["id"]
+            assert primary_vid["path"] == staged_vid["path"]
+            assert primary_vid["metadata"].get("user_uploaded") is True
+            assert primary_vid["metadata"].get("role") == "primary_video"
+            assert primary_vid["metadata"].get("preview_data_url", "").startswith("data:image/")
+
+        # Xiaohongshu blends the uploaded image into 3:4 cards
+        xhs_art = arts_by_plat["xiaohongshu"]
+        assert xhs_art["validation_passed"] is True
+        xhs_imgs = [a for a in xhs_art["assets"] if a["kind"] == "image"]
+        assert len(xhs_imgs) >= 2
+        assert xhs_imgs[0]["metadata"].get("source_image_used") is True
+
+        # WeChat MP & Xiaoyuzhou derivatives also generated cleanly
+        assert "<" in arts_by_plat["wechat_mp"]["rendered_html"]
+        xyz_audios = [a for a in arts_by_plat["xiaoyuzhou"]["assets"] if a["kind"] == "audio"]
+        assert len(xyz_audios) >= 1 and Path(xyz_audios[0]["path"]).is_file()
+
+        # Security check: forbidden source_asset path (.env / .db / ..) must raise ValueError
+        with pytest.raises(ValueError):
+            _run(
+                svc.cs_adapt_content(
+                    title="非法资源路径测试",
+                    raw_text="正文",
+                    target_platforms=["zhihu"],
+                    source_assets=[{"kind": "image", "path": "../.env"}],
+                )
+            )
+
+
+def test_ux_audit_regressions_favicon_emoji_stripping_xhs_x_normalization_and_zero_jargon(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from content_space.contracts import AdaptedArtifact
+    from content_space.service import _normalize_artifact_for_platform_spec
+
+    # 1) GET /favicon.ico returns HTTP 200 (zero 404s in browser network log)
+    svc = _make_isolated_service(
+        tmp_path,
+        environ={"GEMINI_API_KEY": "dummy-ux-regression-credential"},
+        auto_seed=True,
+    )
+    app = create_web_app(service=svc)
+    try:
+        with TestClient(app) as client:
+            r_fav = client.get("/favicon.ico")
+            assert r_fav.status_code == 200
+            assert "image/svg+xml" in r_fav.headers["content-type"]
+            assert "<svg" in r_fav.text
+
+        # 2) Seeded content & simulated live comments contain zero internal developer jargon
+        dash = _run(svc.cs_get_dashboard())
+        sync_out = _run(svc.cs_sync_live_updates(simulate_live_events=True))
+        combined_user_facing_blob = json.dumps(
+            {
+                "seed_title": dash["contents"][0]["title"],
+                "seed_raw": dash["contents"][0]["raw_text"],
+                "seed_tags": dash["contents"][0]["tags"],
+                "synced_events": sync_out["sync_status"]["recent_events"],
+                "curated": sync_out["curated_feedback"],
+            },
+            ensure_ascii=False,
+        )
+        for dev_jargon in ("Content IR", "Canonical Content IR", "CostEstimatorGate", "PlatformRegistry"):
+            assert dev_jargon not in combined_user_facing_blob
+
+        # 3) Emoji stripping in cs_polish_content (even if live LLM returns ✨ in polished_title) & cs_adapt_content
+        emoji_llm = SimpleNamespace(
+            output_text=json.dumps(
+                {
+                    "polished_title": "极简创作：把时间还给内容✨🚀",
+                    "polished_text": "✨ 真正好的工具从不喧宾夺主。\n\n🚀 把精力聚焦在核心表达上。",
+                    "summary_note": "提炼了标题与段落节奏",
+                },
+                ensure_ascii=False,
+            ),
+            usage=SimpleNamespace(total_input_tokens=120, total_output_tokens=90),
+        )
+        mock_client = MagicMock()
+        mock_client.interactions.create.return_value = emoji_llm
+        with patch("google.genai.Client", return_value=mock_client):
+            pol = _run(
+                svc.cs_polish_content(
+                    raw_text="真正好的工具从不喧宾夺主",
+                    title="把时间还给内容✨",
+                    allow_live_api=True,
+                )
+            )
+            assert pol["polished_title"] == "极简创作：把时间还给内容"
+            assert "✨" not in pol["polished_title"]
+            assert "🚀" not in pol["polished_title"]
+
+        adapted = _run(
+            svc.cs_adapt_content(
+                title="把时间还给内容✨🔥",
+                raw_text="✨ 第一段核心观点：工具越简单，思考越自由。\n\n🚀 第二段：一键生成多端预览。",
+                target_platforms=["xiaohongshu", "bilibili", "zhihu", "x"],
+                video_tier="l0_script_bundle",
+                allow_live_api=False,
+            )
+        )
+        ir_adapted = adapted["content_ir"]
+        assert "✨" not in ir_adapted["title"] and "🔥" not in ir_adapted["title"]
+        assert "✨" not in ir_adapted["core_thesis"]
+        for art in adapted["artifacts"]:
+            assert "✨" not in art["title"] and "🔥" not in art["title"]
+            assert art["validation_passed"] is True, f"{art['platform']} warnings: {art['validation_warnings']}"
+
+        # 4) Xiaohongshu raw Markdown stripping & X bold double-numbering normalization
+        xhs_art = AdaptedArtifact(
+            content_id="ir_test",
+            platform=PlatformId.XIAOHONGSHU,
+            modality=Modality.VISUAL_CARDS,
+            title="**超长小红书标题测试：为什么极简创作工作流能把时间还给内容，**✨",
+            subtitle_or_hook="## **核心导读：** `极简` [查看详情](https://example.com)",
+            body_text="## 第一部分\n\n**标题：** 用 `极简` 方式做创作，不要 [外链](https://example.com)！\n\n#极简创作 #效率工具",
+            thread_items=["**图1：** `封面` 重点"],
+            tags=["#极简 创作", "**效率**"],
+            assets=next(a for a in dash["artifacts"] if a["platform"] == "xiaohongshu")["assets"],
+        )
+        _normalize_artifact_for_platform_spec(xhs_art, max_tags=10)
+        svc.platform_registry.validate_artifact(xhs_art)
+        assert xhs_art.validation_passed is True
+        assert xhs_art.validation_warnings == [], f"Unexpected XHS warnings: {xhs_art.validation_warnings}"
+        assert len(xhs_art.title) <= 20
+        assert not xhs_art.title.endswith(("，", "："))
+        assert "**" not in xhs_art.body_text and "`" not in xhs_art.body_text
+
+        x_art = AdaptedArtifact(
+            content_id="ir_test",
+            platform=PlatformId.X,
+            modality=Modality.MICRO_POST_THREAD,
+            title="**Thread Title**✨",
+            body_text="1/14 **1/5** **Key insight:** keep creator tools calm.",
+            thread_items=[
+                "1/14 **1/5** **Key insight:** keep creator tools calm.",
+                "**2/5** Second point with `clean` formatting.",
+                "(3/5) Third takeaway for multi-platform distribution.",
+            ],
+            tags=["AI", "Creator"],
+        )
+        _normalize_artifact_for_platform_spec(x_art, max_tags=5)
+        svc.platform_registry.validate_artifact(x_art)
+        assert x_art.validation_passed is True
+        assert x_art.validation_warnings == [], f"Unexpected X warnings: {x_art.validation_warnings}"
+        assert x_art.thread_items[0].startswith("1/3 Key insight:")
+        assert "**1/5**" not in x_art.thread_items[0]
+        assert all("**" not in item for item in x_art.thread_items)
     finally:
         svc.close()

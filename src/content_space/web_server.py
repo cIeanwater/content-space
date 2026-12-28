@@ -10,6 +10,7 @@ Serves the identical self-contained Dual-Mode UI (`get_app_html()`) over HTTP al
 
 from __future__ import annotations
 
+import base64
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import ipaddress
@@ -22,14 +23,20 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import ValidationError
 
 from content_space import __version__
-from content_space.service import ContentSpaceService, UnknownToolError, redact_payload
+from content_space.service import (
+    MAX_STAGE_MEDIA_BYTES,
+    ContentSpaceService,
+    UnknownToolError,
+    redact_payload,
+)
 from content_space.ui import get_app_html
 
-_MAX_TOOL_REQUEST_BYTES = 10 * 1024 * 1024  # 10 MiB hard cap
+_MAX_TOOL_REQUEST_BYTES = 10 * 1024 * 1024  # 10 MiB hard cap for standard JSON tool calls
+_MAX_UPLOAD_REQUEST_BYTES = 72 * 1024 * 1024  # Envelope cap for 50 MiB decoded media uploads
 
 _SAFE_MEDIA_MIME_TYPES: dict[str, str] = {
     ".png": "image/png",
@@ -43,6 +50,7 @@ _SAFE_MEDIA_MIME_TYPES: dict[str, str] = {
     ".ogg": "audio/ogg",
     ".opus": "audio/opus",
     ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
     ".webm": "video/webm",
     ".html": "text/html; charset=utf-8",
     ".htm": "text/html; charset=utf-8",
@@ -94,6 +102,13 @@ _WIN_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:[/\\]")
 
 _ALLOWED_LOCAL_ORIGIN_HOSTS: frozenset[str] = frozenset(
     {"127.0.0.1", "localhost", "::1", "testserver", "test"}
+)
+
+_FAVICON_SVG: str = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">'
+    '<rect x="6" y="6" width="52" height="52" rx="14" fill="#18181B"/>'
+    '<path d="M32 16L44 32L32 48L20 32Z" fill="#FFFFFF"/>'
+    "</svg>"
 )
 
 
@@ -273,6 +288,14 @@ def create_web_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def serve_favicon() -> Response:
+        return Response(
+            content=_FAVICON_SVG,
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     @app.get("/api/health")
     async def health_check() -> dict[str, Any]:
         return {
@@ -289,19 +312,117 @@ def create_web_app(
         except Exception as exc:
             return _redacted_error_json(500, f"Failed to load dashboard: {exc}")
 
+    @app.post("/api/upload")
+    async def upload_media_endpoint(request: Request) -> JSONResponse:
+        csrf_err = _validate_same_origin_request(request)
+        if csrf_err is not None:
+            return _redacted_error_json(403, csrf_err)
+
+        content_length_hdr = request.headers.get("content-length")
+        if (
+            content_length_hdr
+            and content_length_hdr.isdigit()
+            and int(content_length_hdr) > _MAX_UPLOAD_REQUEST_BYTES
+        ):
+            return _redacted_error_json(413, "Upload request exceeds 50 MiB limit.")
+
+        ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+
+        if ctype == "multipart/form-data":
+            try:
+                async with request.form(
+                    max_files=5,
+                    max_fields=20,
+                    max_part_size=MAX_STAGE_MEDIA_BYTES + 1024 * 1024,
+                ) as form:
+                    upload_item = form.get("file")
+                    if upload_item is None or isinstance(upload_item, str) or not hasattr(upload_item, "read"):
+                        return _redacted_error_json(400, "Multipart upload requires a 'file' field.")
+                    raw_file_bytes = await upload_item.read(MAX_STAGE_MEDIA_BYTES + 1)
+                    if len(raw_file_bytes) > MAX_STAGE_MEDIA_BYTES:
+                        return _redacted_error_json(413, "Uploaded media exceeds 50 MiB limit.")
+                    filename = str(getattr(upload_item, "filename", "") or "")
+                    mime_type = str(getattr(upload_item, "content_type", "") or "application/octet-stream")
+                    caption_val = form.get("caption")
+                    caption = str(caption_val) if isinstance(caption_val, str) else ""
+                    kind_val = form.get("kind")
+                    kind = str(kind_val).strip() if isinstance(kind_val, str) and kind_val.strip() else None
+            except ValueError as exc:
+                return _redacted_error_json(400, f"Invalid multipart upload: {exc}")
+            except Exception as exc:
+                return _redacted_error_json(400, f"Failed to read multipart upload: {exc}")
+
+            data_base64 = base64.b64encode(raw_file_bytes).decode("ascii")
+            try:
+                staged = await svc.cs_stage_media(
+                    filename=filename,
+                    mime_type=mime_type,
+                    data_base64=data_base64,
+                    kind=kind,
+                    caption=caption,
+                )
+                return JSONResponse(content=redact_payload(staged, svc.settings))
+            except (ValueError, PermissionError, TypeError, ValidationError) as exc:
+                status = 413 if "50 MiB" in str(exc) else 400
+                return _redacted_error_json(status, str(exc))
+            except Exception as exc:
+                return _redacted_error_json(500, f"Internal media upload error: {exc}")
+
+        if not ctype or ctype == "application/json" or ctype.endswith("+json"):
+            raw_bytes = await request.body()
+            if len(raw_bytes) > _MAX_UPLOAD_REQUEST_BYTES:
+                return _redacted_error_json(413, "Upload request exceeds 50 MiB limit.")
+            if not raw_bytes or not raw_bytes.strip():
+                return _redacted_error_json(400, "Upload JSON request body cannot be empty.")
+            try:
+                parsed = json.loads(
+                    raw_bytes.decode("utf-8"),
+                    parse_constant=_reject_nan_inf_constant,
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                return _redacted_error_json(400, f"Invalid JSON upload body: {exc}")
+            if not isinstance(parsed, dict):
+                return _redacted_error_json(400, "Upload JSON body must be an object.")
+
+            try:
+                raw_kind = parsed.get("kind")
+                staged = await svc.cs_stage_media(
+                    filename=str(parsed.get("filename") or ""),
+                    mime_type=str(parsed.get("mime_type") or "application/octet-stream"),
+                    data_base64=str(parsed.get("data_base64") or ""),
+                    kind=str(raw_kind).strip() if isinstance(raw_kind, str) and raw_kind.strip() else None,
+                    caption=str(parsed.get("caption") or ""),
+                )
+                return JSONResponse(content=redact_payload(staged, svc.settings))
+            except (ValueError, PermissionError, TypeError, ValidationError) as exc:
+                status = 413 if "50 MiB" in str(exc) else 400
+                return _redacted_error_json(status, str(exc))
+            except Exception as exc:
+                return _redacted_error_json(500, f"Internal media upload error: {exc}")
+
+        return _redacted_error_json(
+            415,
+            f"Unsupported Content-Type {ctype!r}; expected 'multipart/form-data' or 'application/json'.",
+        )
+
     @app.post("/api/tools/{tool_name}")
     async def invoke_tool_endpoint(tool_name: str, request: Request) -> JSONResponse:
         csrf_err = _validate_same_origin_request(request)
         if csrf_err is not None:
             return _redacted_error_json(403, csrf_err)
 
+        max_body_cap = (
+            _MAX_UPLOAD_REQUEST_BYTES if tool_name.strip() == "cs_stage_media" else _MAX_TOOL_REQUEST_BYTES
+        )
+        cap_label = "50 MiB" if max_body_cap == _MAX_UPLOAD_REQUEST_BYTES else "10 MiB"
+
         content_length_hdr = request.headers.get("content-length")
-        if content_length_hdr and content_length_hdr.isdigit() and int(content_length_hdr) > _MAX_TOOL_REQUEST_BYTES:
-            return _redacted_error_json(413, "Request payload exceeds 10 MiB limit.")
+        if content_length_hdr and content_length_hdr.isdigit() and int(content_length_hdr) > max_body_cap:
+            return _redacted_error_json(413, f"Request payload exceeds {cap_label} limit.")
 
         raw_bytes = await request.body()
-        if len(raw_bytes) > _MAX_TOOL_REQUEST_BYTES:
-            return _redacted_error_json(413, "Request payload exceeds 10 MiB limit.")
+        if len(raw_bytes) > max_body_cap:
+            return _redacted_error_json(413, f"Request payload exceeds {cap_label} limit.")
 
         if not raw_bytes or not raw_bytes.strip():
             body: dict[str, Any] = {}
