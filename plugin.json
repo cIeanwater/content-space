@@ -10,12 +10,12 @@
     "打开 Content Space 全域内容空间面板，预览跨模态产物与模型成本路由"
   ],
   "author": {
-    "name": "Content Space Contributors",
-    "url": "https://github.com/content-space/content-space"
+    "name": "cIeanwater",
+    "url": "https://github.com/cIeanwater"
   },
-  "homepage": "https://github.com/content-space/content-space#readme",
+  "homepage": "https://github.com/cIeanwater/content-space#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/content-space/content-space.git"
+    "url": "https://github.com/cIeanwater/content-space.git"
   }
 }

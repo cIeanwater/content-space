@@ -160,7 +160,7 @@ Content Space closes the post-publication loop across all 8 platforms:
 Clone the repository, sync dependencies, and run the cross-platform health check:
 
 ```bash
-git clone https://github.com/content-space/content-space.git
+git clone https://github.com/cIeanwater/content-space.git
 cd content-space
 uv sync --extra dev
 uv run python scripts/bootstrap.py --check
