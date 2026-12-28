@@ -651,3 +651,38 @@ def test_html_css_js_lexical_balance_dom_ids_and_exact_action_parity() -> None:
     assert "@media (max-width: 440px)" in html
     assert "e.isComposing" in js
     assert "e.keyCode === 229" in js
+
+
+def test_ux_audit_favicon_jargon_sanitization_warning_humanization_and_wechat_dedupe() -> None:
+    """Verify inline data:image/svg+xml favicon, DB jargon softening, Chinese warning tips, and WeChat callout/button dedupe."""
+    html = get_app_html()
+    js = _extract_inline_js(html)
+
+    # 1. CSP-safe inline data-URI favicon in <head>
+    assert re.search(r'<link\s+rel="icon"\s+href="data:image/svg\+xml,', html)
+
+    # 2. Unconditional DB jargon softening across comments, replies, history & preview cards
+    soften_fn = _extract_js_function_body(js, "softenCreatorDisplayText")
+    for pattern in ("CostEstimatorGate", "PlatformRegistry", "Content\\s*IR", "L0\\s*\\/\\s*L1\\s*\\/\\s*L2"):
+        assert pattern in soften_fn
+
+    unified_fn = _extract_js_function_body(js, "buildUnifiedFeedbackItems")
+    for field_prefix in ("post_title: softenCreatorDisplayText(", "content: softenCreatorDisplayText(", "suggested_reply: softenCreatorDisplayText("):
+        assert field_prefix in unified_fn
+
+    history_fn = _extract_js_function_body(js, "renderHistoryPopover")
+    assert "softenCreatorDisplayText(ir.title" in history_fn
+
+    # 3. Humanized Chinese validation warnings in #artifact-detail-modal
+    warn_fn = _extract_js_function_body(js, "humanizeValidationWarning")
+    assert "Raw\\s+Markdown\\s+syntax" in warn_fn
+    assert "检测到未转换的 Markdown 符号" in warn_fn
+    modal_fn = _extract_js_function_body(js, "renderArtifactDetailModal")
+    assert "humanizeValidationWarning(" in modal_fn
+
+    # 4. WeChat mobile preview deduplication: single copy-wechat-html action (in modal footer only) & !useRenderedHtml hook guard
+    wechat_fn = _extract_js_function_body(js, "renderWechatMpCard")
+    assert 'data-action="copy-wechat-html"' not in wechat_fn
+    assert "!useRenderedHtml" in wechat_fn
+    assert 'data-action="copy-wechat-html"' in modal_fn
+

@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Content Space · AI 创作者空间</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2314151a'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='system-ui,sans-serif' font-size='13' font-weight='700' fill='%23ffffff'%3ECS%3C/text%3E%3C/svg%3E" />
   <style>
     :root {
       --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
@@ -4268,8 +4269,20 @@
       function getEffectiveArtifact(art) {
         if (!art || typeof art !== "object") return null;
         var edit = state.artifactQuickEdits[art.id];
-        if (!edit) return art;
-        return Object.assign({}, art, edit);
+        var merged = edit ? Object.assign({}, art, edit) : Object.assign({}, art);
+        if (!edit) {
+          merged.title = softenCreatorDisplayText(merged.title);
+          merged.subtitle_or_hook = softenCreatorDisplayText(merged.subtitle_or_hook);
+          merged.body_text = softenCreatorDisplayText(merged.body_text);
+          merged.show_notes = softenCreatorDisplayText(merged.show_notes);
+          if (Array.isArray(merged.thread_items)) {
+            merged.thread_items = merged.thread_items.map(softenCreatorDisplayText);
+          }
+          if (Array.isArray(merged.tags)) {
+            merged.tags = merged.tags.map(softenCreatorDisplayText);
+          }
+        }
+        return merged;
       }
 
       function getSpecForPlatform(platformId) {
@@ -4493,7 +4506,7 @@
                 return (
                   '<div class="history-row' + (isAct ? " active" : "") + '">' +
                     '<button type="button" class="history-row-main" data-action="select-history-item" data-id="' + escapeAttr(cid) + '">' +
-                      '<div style="font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(ir.title || "未命名创作") + "</div>" +
+                      '<div style="font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escapeHtml(softenCreatorDisplayText(ir.title || "未命名创作")) + "</div>" +
                       '<div style="margin-top:3px;font-size:11.5px;color:var(--color-text-muted);display:flex;align-items:center;gap:8px;">' +
                         "<span>" + humanizeModalityKind(ir.source_modality) + "</span>" +
                         "<span>· 已生成 " + artCount + " 平台</span>" +
@@ -4689,18 +4702,76 @@
         }
       }
 
-      function softenSeededDemoJargon(text, isSeededDemo) {
-        var s = String(text || "");
-        if (!isSeededDemo || !s) return s;
+      function softenCreatorDisplayText(text) {
+        var s = String(text === null || text === undefined ? "" : text);
+        if (!s) return "";
         return s
-          .replace(/Canonical\s+Content\s+IR/gi, "统一创作底稿")
+          .replace(/Canonical\s+Content\s*IR/gi, "统一创作底稿")
           .replace(/Content\s*IR/gi, "创作底稿")
-          .replace(/（\s*L0\s*\/\s*L1\s*\/\s*L2\s*）/g, "（多模式视频）")
-          .replace(/\bL0\s*\/\s*L1\s*\/\s*L2\b/g, "多模式视频")
-          .replace(/\bL([012])\s+/g, "");
+          .replace(/CostEstimatorGate/gi, "成本预估")
+          .replace(/PlatformRegistry/gi, "平台连接")
+          .replace(/CrossModalOrchestrator/gi, "多平台生成")
+          .replace(/InteractionTriageEngine/gi, "智能评论筛选")
+          .replace(/PersonaReplyAgent/gi, "评论回复助手")
+          .replace(/ModelRouter/gi, "模型调度")
+          .replace(/（\s*L0\s*\/\s*L1\s*\/\s*L2\s*）/gi, "（多模式视频）")
+          .replace(/\bL0\s*\/\s*L1\s*\/\s*L2\b/gi, "多模式视频")
+          .replace(/\bL0\s*分镜/gi, "分镜")
+          .replace(/\bL1\s*动态/gi, "动态")
+          .replace(/\bL2\s*(?:生成式|Gemini)/gi, "AI 生成");
       }
 
-      function resolveCardPreviewVisual(pid, art, isSeededDemo) {
+      function humanizeValidationWarning(rawWarn) {
+        var w = String(rawWarn || "").trim();
+        if (!w) return "";
+        if (/Raw\s+Markdown\s+syntax/i.test(w)) {
+          return "检测到未转换的 Markdown 符号，可在「微调文案」中整理为纯文本分段";
+        }
+        var tm = /Title\s+length\s*\((\d+)\)\s*exceeds[\s\S]*?limit\s+of\s+(\d+)/i.exec(w);
+        if (tm) {
+          return "标题略长（当前 " + tm[1] + " 字，平台建议不超过 " + tm[2] + " 字），可适当精简";
+        }
+        var bm = /(?:Body\s+length\s*\((\d+)\)|weighted\s+length\s*\((\d+)\))[\s\S]*?exceeds[\s\S]*?(\d+)\s+characters/i.exec(w);
+        if (bm) {
+          var curLen = bm[1] || bm[2] || "";
+          return "正文字数超出平台单篇上限（" + (curLen ? ("当前 " + curLen + "，") : "") + "建议控制在 " + bm[3] + " 以内）";
+        }
+        var gm = /Tag\s+count\s*\((\d+)\)\s*exceeds[\s\S]*?limit\s+of\s+(\d+)/i.exec(w);
+        if (gm) {
+          return "话题标签偏多（当前 " + gm[1] + " 个，建议不超过 " + gm[2] + " 个）";
+        }
+        var fm = /Forbidden\s+pattern\s+[\x27\x22]([^\x27\x22]+)[\x27\x22]/i.exec(w);
+        if (fm) {
+          return "包含平台敏感或引导词「" + fm[1] + "」，发布前建议替换表述";
+        }
+        if (/External\s+(?:link|URL)\s+leakage/i.test(w)) {
+          return "该平台不支持直接跳转站外链接，建议改为纯文字说明";
+        }
+        if (/requires\s+a\s+non-empty\s+title/i.test(w)) {
+          return "请补充标题后再发布";
+        }
+        if (/content\s+body\s+cannot\s+be\s+empty|empty\s+body_text|is\s+empty/i.test(w)) {
+          return "正文内容为空，请补充文案";
+        }
+        if (/digest\/subtitle\s+length[\s\S]*?exceeds\s+120/i.test(w)) {
+          return "公众号摘要略长（建议控制在 120 字以内）";
+        }
+        if (/WeChat\s+MP[\s\S]*?image\s+src/i.test(w)) {
+          return "公众号正文包含外部图片链接，粘贴到后台后建议重新上传原图";
+        }
+        if (/WeChat\s+MP\s+requires\s+non-empty/i.test(w)) {
+          return "公众号富文本排版为空，可在微调文案中补充正文";
+        }
+        if (/timestamp|00:00/i.test(w) && /[A-Za-z]{4,}/.test(w)) {
+          return "章节时间轴建议从 00:00 开始并按时间顺序递增排列";
+        }
+        if (!/[\u4e00-\u9fff]/.test(w) && /[A-Za-z]{4,}/.test(w)) {
+          return "请留意该平台的字数与排版规范，可点击「微调文案」按需调整";
+        }
+        return softenCreatorDisplayText(w);
+      }
+
+      function resolveCardPreviewVisual(pid, art) {
         var assets = asArray(art.assets);
         var imgAsset = assets.find(function (a) { return Boolean(a && a.kind === "image"); });
         var vidAsset = assets.find(function (a) { return Boolean(a && a.kind === "video"); });
@@ -4738,7 +4809,7 @@
         } else {
           snippet = String(art.subtitle_or_hook || art.body_text || art.title || "").replace(/[#*`>\[\]]/g, "").trim();
         }
-        snippet = softenSeededDemoJargon(snippet, isSeededDemo);
+        snippet = softenCreatorDisplayText(snippet);
         return (
           '<div class="preview-card-thumb">' +
             '<div class="preview-card-quote">' +
@@ -4777,7 +4848,6 @@
           if (a && a.platform) artByPlat[a.platform] = getEffectiveArtifact(a);
         });
 
-        var isSeededDemo = Boolean(currentIr && String(currentIr.title || "").indexOf("一源八发：") === 0);
         var orderedArts = PLATFORM_ORDER
           .filter(function (pid) { return Boolean(artByPlat[pid]); })
           .map(function (pid) { return artByPlat[pid]; });
@@ -4786,19 +4856,18 @@
           var pid = art.platform;
           var meta = getPlatformMeta(pid);
           var firstThread = asArray(art.thread_items)[0];
-          var rawExcerpt = softenSeededDemoJargon(
+          var rawExcerpt = softenCreatorDisplayText(
             String(art.subtitle_or_hook || firstThread || art.body_text || "")
               .replace(/^#{1,4}\s+/gm, "")
               .replace(/\[TOC\]/g, "")
-              .trim(),
-            isSeededDemo
+              .trim()
           );
           var pubBadge = formatHumanPublishStatus(art.publish_status);
           var formatLabel = (art.modality === "video_short" && (pid === "bilibili" || pid === "youtube"))
             ? "竖屏视频"
             : meta.formatBadge;
           var firstTag = asArray(art.tags).length
-            ? softenSeededDemoJargon(String(art.tags[0]).replace(/^#/, ""), isSeededDemo)
+            ? softenCreatorDisplayText(String(art.tags[0]).replace(/^#/, ""))
             : "";
 
           return (
@@ -4814,9 +4883,9 @@
                     '<span class="pill">' + escapeHtml(formatLabel) + "</span>" +
                   "</div>" +
                 "</div>" +
-                resolveCardPreviewVisual(pid, art, isSeededDemo) +
+                resolveCardPreviewVisual(pid, art) +
                 '<div style="margin-top:11px;">' +
-                  '<h3 class="preview-card-title">' + escapeHtml(softenSeededDemoJargon(art.title || "未命名内容", isSeededDemo)) + "</h3>" +
+                  '<h3 class="preview-card-title">' + escapeHtml(softenCreatorDisplayText(art.title || "未命名内容")) + "</h3>" +
                   '<p class="preview-card-excerpt">' + escapeHtml(rawExcerpt.slice(0, 100)) + "</p>" +
                 "</div>" +
               "</div>" +
@@ -4835,7 +4904,7 @@
             '<div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;">' +
               '<h2 class="section-title">多平台预览</h2>' +
               (currentIr && currentIr.title
-                ? '<span style="font-size:13px;color:var(--color-text-secondary);">《' + escapeHtml(currentIr.title) + "》 · 共 " + orderedArts.length + " 个平台版本</span>"
+                ? '<span style="font-size:13px;color:var(--color-text-secondary);">《' + escapeHtml(softenCreatorDisplayText(currentIr.title)) + "》 · 共 " + orderedArts.length + " 个平台版本</span>"
                 : "") +
             "</div>" +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
@@ -4935,11 +5004,20 @@
           return;
         }
 
-        var warnings = asArray(art.validation_warnings);
+        var rawWarnings = asArray(art.validation_warnings);
+        var seenWarnMap = {};
+        var warnings = [];
+        rawWarnings.forEach(function (rw) {
+          var hw = humanizeValidationWarning(rw);
+          if (hw && !seenWarnMap[hw]) {
+            seenWarnMap[hw] = true;
+            warnings.push(hw);
+          }
+        });
         var pubRes = state.lastPublishResults[art.id];
         var warningBanner = warnings.length
           ? '<div style="margin-bottom:14px;padding:10px 14px;border-radius:10px;background:var(--color-warning-soft);color:var(--color-warning);font-size:12.5px;">' +
-              "<strong>平台格式提示：</strong> " + warnings.map(escapeHtml).join(" ｜ ") +
+              "<strong>排版小贴士：</strong> " + warnings.map(escapeHtml).join(" ｜ ") +
             "</div>"
           : "";
 
@@ -5112,10 +5190,20 @@
         var coverAsset = asArray(art.assets).find(function (a) { return Boolean(a && a.kind === "image"); });
         var coverUrl = resolveAssetUrl(coverAsset);
         var hasQuickBodyEdit = Boolean(state.artifactQuickEdits[art.id] && state.artifactQuickEdits[art.id].body_text !== undefined);
-        var richBody = (!hasQuickBodyEdit && art.rendered_html)
-          ? sanitizeRichHtml(art.rendered_html)
-          : renderMarkdown(art.body_text);
-        var tagList = asArray(art.tags);
+        var useRenderedHtml = Boolean(!hasQuickBodyEdit && art.rendered_html);
+        var cleanedRendered = useRenderedHtml
+          ? softenCreatorDisplayText(String(art.rendered_html)).replace(/CORE\s+THESIS\s*[·•]\s*/gi, "")
+          : "";
+        var richBody = useRenderedHtml
+          ? sanitizeRichHtml(cleanedRendered)
+          : renderMarkdown(softenCreatorDisplayText(art.body_text));
+        var hookText = softenCreatorDisplayText(art.subtitle_or_hook || "").trim();
+        var showHookCallout = Boolean(
+          hookText &&
+          !useRenderedHtml &&
+          (!art.body_text || String(art.body_text).indexOf(hookText) === -1)
+        );
+        var tagList = asArray(art.tags).map(softenCreatorDisplayText);
 
         return (
           '<div class="wechat-phone">' +
@@ -5124,17 +5212,17 @@
             "</div>" +
             '<div style="padding:8px 16px;border-bottom:1px solid var(--color-border-primary);background:var(--color-background-secondary);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
               '<span class="pill" style="background:rgba(7,193,96,0.14);color:#06964b;border:1px solid rgba(7,193,96,0.3);">微信公众号手机预览</span>' +
-              '<button type="button" class="btn btn-sm" data-action="copy-wechat-html" data-id="' + escapeAttr(art.id) + '">复制富文本 HTML</button>' +
+              '<span style="font-size:11.5px;color:var(--color-text-muted);">支持底部一键复制富文本直粘后台</span>' +
             "</div>" +
             '<div class="wechat-reader">' +
-              '<h2 class="wechat-title">' + escapeHtml(art.title || "") + "</h2>" +
+              '<h2 class="wechat-title">' + escapeHtml(softenCreatorDisplayText(art.title || "")) + "</h2>" +
               '<div class="wechat-byline">' +
                 '<span class="pill" style="padding:1px 6px;font-size:10.5px;">原创</span>' +
                 '<span class="wechat-acct-name">' + escapeHtml(metric.account_name) + "</span>" +
                 "<span>精选排版</span>" +
               "</div>" +
-              (art.subtitle_or_hook
-                ? '<div style="padding:10px 13px;margin-bottom:16px;background:var(--color-background-secondary);border-left:3px solid #07c160;font-size:13px;color:var(--color-text-secondary);">' + escapeHtml(art.subtitle_or_hook) + "</div>"
+              (showHookCallout
+                ? '<div style="padding:10px 13px;margin-bottom:16px;background:var(--color-background-secondary);border-left:3px solid #07c160;font-size:13px;color:var(--color-text-secondary);">' + escapeHtml(hookText) + "</div>"
                 : "") +
               '<div class="wechat-rich-content">' + richBody + "</div>" +
               (tagList.length
@@ -5506,23 +5594,23 @@
             reply_id: finalReplyId,
             comment_id: finalCommentId,
             platform: pid,
-            post_title: String(mergedCmt.post_title || mergedRaw.post_title || ""),
+            post_title: softenCreatorDisplayText(mergedCmt.post_title || mergedRaw.post_title || ""),
             author_name: String(mergedCmt.author_name || mergedRaw.author_name || "热心读者"),
             author_handle: String(mergedCmt.author_handle || mergedRaw.author_handle || ""),
-            content: String(mergedCmt.content || mergedRaw.comment_text || mergedRaw.content || ""),
+            content: softenCreatorDisplayText(mergedCmt.content || mergedRaw.comment_text || mergedRaw.content || ""),
             likes: Number((mergedCmt.likes !== undefined ? mergedCmt.likes : mergedRaw.likes) || 0),
             created_at: String(mergedCmt.created_at || mergedRaw.created_at || ""),
             priority: resolvedPriority,
             triage_reason: resolvedTriageReason,
-            suggested_reply: String(mergedRaw.suggested_reply || (existing && existing.suggested_reply) || ""),
-            alternative_reply: String(mergedRaw.alternative_reply || (existing && existing.alternative_reply) || ""),
-            sent_reply_text: String((receipt && receipt.reply_text) || mergedRaw.replied_text || mergedRaw.sent_reply_text || mergedRaw.suggested_reply || ""),
+            suggested_reply: softenCreatorDisplayText(mergedRaw.suggested_reply || (existing && existing.suggested_reply) || ""),
+            alternative_reply: softenCreatorDisplayText(mergedRaw.alternative_reply || (existing && existing.alternative_reply) || ""),
+            sent_reply_text: softenCreatorDisplayText((receipt && receipt.reply_text) || mergedRaw.replied_text || mergedRaw.sent_reply_text || mergedRaw.suggested_reply || ""),
             status: resolvedStatus,
             is_excluded_from_curated: excludedFromCurated,
             is_curated: !excludedFromCurated && Boolean(isFromCurated || (existing && existing.is_curated)),
             value_score: valueMeta.score,
             value_category: valueMeta.categoryText,
-            why_valuable: valueMeta.whyValuable,
+            why_valuable: softenCreatorDisplayText(valueMeta.whyValuable),
             receipt: receipt
           };
 
@@ -5565,7 +5653,7 @@
           var effMode = (receipt && receipt.dispatch_mode) || resolveEffectiveConnectorMode(item.platform, null, getMetricForPlatform(item.platform));
           var modeMeta = classifyDirectReplyMode(effMode, item.platform);
           var studioUrl = (receipt && isSafeHttpUrl(receipt.studio_url)) ? receipt.studio_url : getPlatformStudioUrl(item.platform);
-          var sentBody = (receipt && receipt.reply_text) || item.sent_reply_text || editEntry.text;
+          var sentBody = softenCreatorDisplayText((receipt && receipt.reply_text) || item.sent_reply_text || editEntry.text);
           receiptBanner =
             '<div class="direct-reply-receipt">' +
               '<div style="min-width:0;flex:1;">' +
@@ -6394,9 +6482,9 @@
           state.contentKind = "text";
         }
 
-        if (titleEl) titleEl.value = ir.title || "";
-        if (bodyEl) bodyEl.value = reconstructIrBody(ir);
-        if (tagsEl) tagsEl.value = asArray(ir.tags).join(", ");
+        if (titleEl) titleEl.value = softenCreatorDisplayText(ir.title || "");
+        if (bodyEl) bodyEl.value = softenCreatorDisplayText(reconstructIrBody(ir));
+        if (tagsEl) tagsEl.value = asArray(ir.tags).map(softenCreatorDisplayText).join(", ");
         state.stagedAssets = asArray(ir.source_assets).map(function (a) { return Object.assign({}, a); });
         state.polishSuggestion = null;
         state.historyPopoverOpen = false;
