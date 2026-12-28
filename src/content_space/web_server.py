@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import ValidationError
 
 from content_space import __version__
@@ -102,6 +102,13 @@ _WIN_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:[/\\]")
 
 _ALLOWED_LOCAL_ORIGIN_HOSTS: frozenset[str] = frozenset(
     {"127.0.0.1", "localhost", "::1", "testserver", "test"}
+)
+
+_FAVICON_SVG: str = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">'
+    '<rect x="6" y="6" width="52" height="52" rx="14" fill="#18181B"/>'
+    '<path d="M32 16L44 32L32 48L20 32Z" fill="#FFFFFF"/>'
+    "</svg>"
 )
 
 
@@ -279,6 +286,14 @@ def create_web_app(
             content=get_app_html(),
             media_type="text/html; charset=utf-8",
             headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def serve_favicon() -> Response:
+        return Response(
+            content=_FAVICON_SVG,
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
         )
 
     @app.get("/api/health")

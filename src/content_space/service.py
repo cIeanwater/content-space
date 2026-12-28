@@ -70,6 +70,7 @@ from content_space.engagement import (
     x_weighted_length,
 )
 from content_space.pipeline import ContentIRParser, CrossModalOrchestrator
+from content_space.pipeline.orchestrator import sanitize_xiaohongshu_text
 from content_space.pipeline.visual_renderer import ASSET_PREVIEW_MAX_BYTES, encode_preview_data_url
 from content_space.platforms import (
     PLATFORM_STUDIO_URLS,
@@ -226,22 +227,110 @@ def _truncate_x_weighted(text: str, max_weighted: int) -> str:
     return "".join(acc).rstrip(" ,，。；;—-") + "…"
 
 
+_TITLE_EMOJI_STRIP_RE = re.compile(
+    r"[\U0001F000-\U0001FAFF"
+    r"\u2600-\u27BF"
+    r"\u2300-\u23FF"
+    r"\u2B00-\u2BFF"
+    r"\uFE00-\uFE0F"
+    r"\u200D\u20E3]"
+)
+
+_X_LEADING_NUMBER_RE = re.compile(
+    r"^\s*(?:\*{1,2}\s*)?(?:tweet\s*#?\s*)?[\[(]?\d{1,2}\s*/\s*(?:\d{1,2})?[\])]?"
+    r"(?:\s*[:：.\-—])?(?:\s*\*{1,2})?\s*",
+    re.IGNORECASE,
+)
+
+
+def _strip_emoji_for_title(text: str) -> str:
+    """Remove Emoji and dingbat pictographs from titles so Pillow CJK fonts never render tofu boxes `□`."""
+    if not text:
+        return ""
+    cleaned = _TITLE_EMOJI_STRIP_RE.sub("", text)
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+def _strip_xhs_raw_markdown(text: str) -> str:
+    """Convert raw Markdown markers (`**bold**`, `## heading`, `` `code` ``, `[link](url)`) to clean plain text for Xiaohongshu."""
+    if not text:
+        return ""
+    s = text.replace("\r\n", "\n")
+    s = re.sub(r"(`{3,}|~{3,})[\w.+-]*\n?", "", s)
+    s = re.sub(r"!\[([^\]]*)\]\([^)\n]*\)", r"\1", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)\n]*\)", r"\1", s)
+    s = re.sub(r"(?m)^\s*#{1,6}\s+", "", s)
+    s = re.sub(r"(?m)^\s*>\s*", "", s)
+    for _ in range(2):
+        s = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", s)
+        s = re.sub(r"__([^_\n]+)__", r"\1", s)
+        s = re.sub(r"~~([^~\n]+)~~", r"\1", s)
+        s = re.sub(r"`([^`\n]+)`", r"\1", s)
+    s = s.replace("**", "").replace("__", "").replace("~~", "").replace("```", "").replace("~~~", "").replace("`", "")
+    # Sanitize forbidden superlatives/URLs line-by-line while preserving paragraph breaks & #hashtags
+    cleaned_lines = [sanitize_xiaohongshu_text(line) if line.strip() else "" for line in s.split("\n")]
+    joined = "\n".join(cleaned_lines).strip()
+    return re.sub(r"\n{3,}", "\n\n", joined)
+
+
+def _strip_x_tweet_prefix_and_markdown(text: str) -> str:
+    """Repeatedly strip leading `1/5` / `**1/5**` / `(1/5)` markers and raw Markdown emphasis from X tweet text."""
+    s = (text or "").strip()
+    while s:
+        nxt = _X_LEADING_NUMBER_RE.sub("", s).strip()
+        if nxt == s:
+            break
+        s = nxt
+    s = re.sub(r"(?m)^\s*#{1,6}\s+", "", s)
+    for _ in range(2):
+        s = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", s)
+        s = re.sub(r"__([^_\n]+)__", r"\1", s)
+        s = re.sub(r"`([^`\n]+)`", r"\1", s)
+    s = s.replace("**", "").replace("__", "").replace("`", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _normalize_artifact_for_platform_spec(artifact: AdaptedArtifact, max_tags: int) -> AdaptedArtifact:
-    """Ensure platform-specific weighted lengths and tag caps strictly obey PlatformSpec."""
+    """Ensure platform-specific weighted lengths, plain-text rules, and tag caps strictly obey PlatformSpec."""
     if max_tags >= 0 and len(artifact.tags) > max_tags:
         artifact.tags = artifact.tags[:max_tags]
+
+    if artifact.platform == PlatformId.XIAOHONGSHU:
+        clean_xhs_title = _strip_emoji_for_title(_strip_xhs_raw_markdown(artifact.title))
+        clean_xhs_title = re.sub(r"\s+", " ", clean_xhs_title).strip()
+        if len(clean_xhs_title) > 20:
+            clean_xhs_title = clean_xhs_title[:20].rstrip(" ，,：:；;、—-｜|.!！?？")
+        else:
+            clean_xhs_title = clean_xhs_title.rstrip(" ，,：:；;、—-｜|.")
+        artifact.title = clean_xhs_title or "核心干货图卡拆解"
+        artifact.subtitle_or_hook = _strip_xhs_raw_markdown(artifact.subtitle_or_hook)[:100]
+        artifact.body_text = _strip_xhs_raw_markdown(artifact.body_text)
+        if artifact.thread_items:
+            artifact.thread_items = [
+                _strip_xhs_raw_markdown(item)
+                for item in artifact.thread_items
+                if _strip_xhs_raw_markdown(item)
+            ]
+        cleaned_tags: list[str] = []
+        for raw_t in artifact.tags:
+            t_clean = re.sub(r"[\s#]+", "", _strip_xhs_raw_markdown(raw_t))[:20]
+            if t_clean and t_clean not in cleaned_tags:
+                cleaned_tags.append(t_clean)
+        artifact.tags = cleaned_tags[: (max_tags if max_tags >= 0 else 10)]
+        return artifact
+
     if artifact.platform != PlatformId.X:
         return artifact
 
     raw_items = list(artifact.thread_items) if artifact.thread_items else [artifact.body_text or artifact.title]
     stripped_segments: list[str] = []
     for item in raw_items:
-        no_num = re.sub(r"^\s*\d{1,2}/\d{1,2}\s+", "", (item or "").strip()).strip()
+        no_num = _strip_x_tweet_prefix_and_markdown(item)
         if no_num:
             stripped_segments.append(no_num)
 
     if not stripped_segments:
-        stripped_segments = [_truncate_x_weighted(artifact.title or "Key insights.", 220)]
+        stripped_segments = [_truncate_x_weighted(_strip_x_tweet_prefix_and_markdown(artifact.title) or "Key insights.", 220)]
 
     expanded: list[str] = []
     for idx, seg in enumerate(stripped_segments):
@@ -261,8 +350,8 @@ def _normalize_artifact_for_platform_spec(artifact: AdaptedArtifact, max_tags: i
 
     artifact.thread_items = numbered
     artifact.body_text = numbered[0]
-    artifact.subtitle_or_hook = _truncate_x_weighted(artifact.subtitle_or_hook or numbered[0], 240)
-    artifact.title = _truncate_x_weighted(artifact.title, 260)
+    artifact.subtitle_or_hook = _truncate_x_weighted(_strip_x_tweet_prefix_and_markdown(artifact.subtitle_or_hook) or numbered[0], 240)
+    artifact.title = _truncate_x_weighted(_strip_emoji_for_title(_strip_x_tweet_prefix_and_markdown(artifact.title)) or "Thread", 260)
     return artifact
 
 
@@ -304,48 +393,44 @@ def _coerce_safe_int(
     return res
 
 
-_SEED_DEMO_TITLE = "一源八发：如何用低成本跨模态 AI 工作流打通图文、播客与动态视频"
+_SEED_DEMO_TITLE = "一次深度创作，八端自然表达：我的极简 AI 多平台内容工作流"
 
-_SEED_DEMO_MARKDOWN = """## 核心论点：先解析平台无关的 Content IR，再并行编译到八大原生媒介
+_SEED_DEMO_MARKDOWN = """## 核心观点：把注意力留给真实思考，把繁琐的跨平台改版交给自动化工作流
 
-大多数多平台创作者最大的效率瓶颈，并不是“写不出好内容”，而是写完一篇深度长文后还要手工改写八遍格式、切不同比例的封面、录播客口播并剪辑带字幕视频。直接把全文丢给大模型重复改写八次，不仅导致 Token 费用线性膨胀，还会造成代码示例、核心结论与时间轴发生语义漂移。
+大多数创作者最大的效率瓶颈，并不是“写不出好内容”，而是写完一篇真诚的深度内容后，还要手工改写八遍格式、切不同比例的封面、录播客口播并剪辑带字幕视频。反复在不同后台之间复制粘贴，很容易消耗掉原本用来思考与打磨观点的创作热情。
 
-> 核心工程解法：借鉴编译器中间表示（Canonical Content IR）思想，一次性提炼核心论点、结构化章节、代码片段与口播节奏，再结合分级预算门控并行编译到知乎、小红书、Bilibili、X、CSDN、微信公众号、小宇宙与 YouTube。
+> 核心思路：先在一份干净的创作底稿里把核心观点、关键案例与口播节奏打磨扎实，再一键生成适配知乎、小红书、Bilibili、X、CSDN、微信公众号、小宇宙与 YouTube 的原生内容与预览。
 
-## 一、跨模态分级预算门控（L0 / L1 / L2）的成本工程
+## 一、图文、播客与多模式视频的灵活组合
 
-- **L0 分镜脚本资产包（~$0.01）**：自动产出结构化分镜表、口播逐字稿与多比例高清封面图，适合真人出镜拍摄或极速冷启动。
-- **L1 动态图文配音视频（~$0.02-$0.05，高性价比主力）**：结合自然语音 TTS、动态排版幻灯帧与烧录硬字幕合成高清 MP4，无需真人出镜即可覆盖 Bilibili 与 YouTube。
-- **L2 生成式 AI 视频（~$0.30+，严格预算门控）**：调用 `gemini-omni-1.2-flash` 合成动态镜头，系统在执行前强制触发成本预估确认门禁，杜绝意外账单。
+- **分镜脚本与封面直出**：自动整理分段看点、口播逐字稿与多比例高清封面图，非常适合真人实拍或快速发稿。
+- **配音动态图文视频**：结合自然语音配音、清晰的视觉幻灯画面与同步字幕合成高清 MP4，不露脸也能轻松覆盖视频平台。
+- **实拍原片多端协同**：上传一段原创视频或几张实拍配图，视频平台直接复用原片并配齐时间轴章节，图文与播客平台同步延伸出深度专栏与音频节目。
 
-## 二、多模型能力路由与本地确定性兜底实现
+## 二、极简创作工作流示例
 
 ```python
-from content_space.contracts import TaskCapability, VideoTier
-
-def route_creator_task(capability: TaskCapability, tier: VideoTier, approved: bool) -> str:
-    if capability == TaskCapability.DEEP_REWRITE:
-        return "gemini-4-hydrogen"
-    if capability in (TaskCapability.FAST_TRIAGE, TaskCapability.PERSONA_REPLY):
-        return "gemini-3.5-flash-lite"
-    if tier == VideoTier.L2_GENERATIVE_AI and not approved:
-        raise PermissionError("L2 generative video requires explicit budget approval")
-    return "local_deterministic"
+def plan_creator_distribution(content_kind: str, has_video: bool) -> list[str]:
+    if content_kind == "video" or has_video:
+        return ["bilibili", "youtube", "xiaohongshu", "wechat_mp"]
+    if content_kind == "image_text":
+        return ["xiaohongshu", "wechat_mp", "x", "zhihu"]
+    return ["zhihu", "wechat_mp", "x", "csdn", "xiaoyuzhou"]
 ```
 
-## 三、八大平台受众人设自治与高价值反馈精筛
+## 三、贴合每个社区语境的原生表达与读者互动
 
-1. **深度技术与专栏社区（知乎 / CSDN / 微信公众号）**：知乎强调结论先行与逻辑边界探讨；CSDN 自动挂载 `[TOC]` 目录与语法高亮代码块；公众号编译内联富文本 HTML 并将外链转为文末脚注。
-2. **高互动视觉与串推社区（小红书 / X）**：小红书严格过滤极限词与外链并渲染 3:4 暖色卡片组图；X 自动拆分为 280 权重字符以内的编号 Thread 串推。
-3. **长音频与视频社区（小宇宙 / Bilibili / YouTube）**：统一对齐 `00:00` 章节时间轴 Show Notes，并通过分级自治回复 Agent 从海量打卡评论中精准提炼深度技术追问、纠错预警与商务合作线索。
+1. **深度专栏社区（知乎 / CSDN / 微信公众号）**：知乎注重结论先行与开放讨论；CSDN 自动生成目录与代码排版；公众号呈现清爽的移动端富文本阅读体验。
+2. **视觉卡片与短内容社区（小红书 / X）**：小红书自动排版 3:4 暖色知识图卡与精炼笔记；X 自动拆分为节奏明快的编号串推。
+3. **播客与长视频社区（小宇宙 / Bilibili / YouTube）**：自动对齐 `00:00` 章节时间轴，并从各平台评论区智能精选出真正值得创作者亲自回复的读者提问、纠错提醒与合作邀约。
 """
 
 _SEED_DEMO_TAGS: list[str] = [
-    "跨模态工作流",
-    "ContentIR",
-    "MCP插件",
-    "AI工程实践",
-    "创作者工具",
+    "内容创作",
+    "极简工作流",
+    "多平台分发",
+    "AI辅助创作",
+    "效率工具",
 ]
 
 _INITIAL_ACTIVITY_BASELINES: dict[PlatformId, dict[str, int]] = {
@@ -362,79 +447,79 @@ _INITIAL_ACTIVITY_BASELINES: dict[PlatformId, dict[str, int]] = {
 _LIVE_SIMULATED_COMMENT_POOL: tuple[dict[str, Any], ...] = (
     {
         "platform": PlatformId.ZHIHU,
-        "author_name": "分布式系统老周",
-        "author_handle": "@zhou_distributed",
-        "content": "请教一个架构边界问题：当源内容是 40 分钟播客逐字稿时，Content IR 的段落切分如何避免长上下文摘要丢失关键公式与定量结论？",
+        "author_name": "独立创作者老周",
+        "author_handle": "@zhou_creator",
+        "content": "请教一个长文改编问题：当原始素材是一场 40 分钟的播客对谈逐字稿时，怎么切分上下文段落才能避免浓缩成图文时漏掉关键数据与核心结论？",
         "likes": 37,
     },
     {
         "platform": PlatformId.XIAOHONGSHU,
         "author_name": "独立开发小葵",
         "author_handle": "@xiaokui_indie",
-        "content": "干货密度太高啦！想求一期关于小红书 3:4 知识图卡字号层级与留白间距的具体参数建议，每次自己排代码截图都容易糊~",
+        "content": "干货密度太高啦！想求一期关于小红书 3:4 知识图卡字号层级与留白间距的具体参数建议，每次自己排长截图都容易显得拥挤~",
         "likes": 29,
     },
     {
         "platform": PlatformId.BILIBILI,
-        "author_name": "硬核编译原理课代表",
+        "author_name": "视频剪辑课代表",
         "author_handle": "UID:6629104",
-        "content": "报告 UP 主，视频 01:15 处展示的 FFmpeg 字幕时间轴如果有中英混排长句，建议增加双行自动折行宽度阈值，不然窄屏端容易贴边！",
+        "content": "报告 UP 主，视频 01:15 处展示的字幕时间轴如果有中英混排长句，建议增加双行自动折行宽度阈值，不然手机窄屏观看容易贴边！",
         "likes": 64,
     },
     {
         "platform": PlatformId.X,
         "author_name": "Liam O'Connor",
         "author_handle": "@liamshipsai",
-        "content": "Super clean MCP App architecture! Would you be open to a podcast guest slot or devtool partnership showcase next month?",
+        "content": "Love this minimalist creator studio workflow! Would you be open to a podcast guest slot or creator-tool partnership showcase next month?",
         "likes": 24,
     },
     {
         "platform": PlatformId.CSDN,
         "author_name": "rust_py_bridge",
         "author_handle": "rust_py_bridge",
-        "content": "博主，实测在 macOS Sequoia 下用 uv 启动 stdio MCP 服务非常稳，但建议在文档补充一下 SQLite WAL 模式下备份 `.db-wal` 文件的注意事项？",
+        "content": "博主，实测在 macOS 下本地跑这套多端排版工作流非常稳，建议下一篇补充讲讲多图与代码块混排时的移动端阅读适配参数？",
         "likes": 19,
     },
     {
         "platform": PlatformId.WECHAT_MP,
-        "author_name": "陈主编 · 极客前沿周刊",
-        "author_handle": "geek_weekly_editor",
-        "content": "老师您好，这篇关于跨模态 Content IR 与成本门控的文章非常契合我们《AI 工程周刊》读者，希望能申请开白转载并探讨季度专栏约稿合作！",
+        "author_name": "陈主编 · 新媒体前沿周刊",
+        "author_handle": "media_weekly_editor",
+        "content": "老师您好，这篇关于极简 AI 创作与多平台分发的文章非常契合我们《数字创作者周刊》读者，希望能申请开白转载并探讨季度专栏约稿合作！",
         "likes": 33,
     },
     {
         "platform": PlatformId.XIAOYUZHOU,
         "author_name": "通勤路上的产品人阿哲",
         "author_handle": "azhe_pm_fm",
-        "content": "早高峰地铁上听完，04:20 聊到『把机械排版交给确定性流水线，把价值判断留给创作者』那段太戳我了，建议下期专门聊聊个人创作者的知识库沉淀方法！",
+        "content": "早高峰地铁上听完，04:20 聊到『把机械排版交给自动化工具，把审美与判断留给创作者』那段太戳我了，建议下期专门聊聊个人选题库的日常积累方法！",
         "likes": 48,
     },
     {
         "platform": PlatformId.YOUTUBE,
         "author_name": "Priya Nair",
         "author_handle": "@priyabuilds",
-        "content": "At 02:30 how do you calibrate the CostEstimatorGate token multiplier for bilingual CJK + code markdown inputs without underestimating?",
+        "content": "At 02:30 how do you pace bilingual chapters and visual slides so technical viewers stay engaged without feeling overwhelmed?",
         "likes": 41,
     },
     {
         "platform": PlatformId.ZHIHU,
-        "author_name": "云原生观察者林川",
-        "author_handle": "@linchuan_cloud",
-        "content": "如果外部社区 MCP Server 进程偶发无响应或超时，PlatformRegistry 的降级导出包机制能不能自动保留上次失败的诊断上下文？",
+        "author_name": "内容策略师林川",
+        "author_handle": "@linchuan_notes",
+        "content": "请问在同一篇深度观点同步发往知乎专栏和公众号时，你们一般怎么区分两边开篇导语的语气和模型提示词参数？",
         "likes": 26,
     },
     {
         "platform": PlatformId.BILIBILI,
         "author_name": "全栈野生菌",
         "author_handle": "UID:1820493",
-        "content": "建议下一期出一套 9:16 竖屏短视频跟 16:9 横屏长视频同源双出的实测对比，特别想看字幕排版怎么自适应不同画幅！",
+        "content": "建议下一期出一套 9:16 竖屏短视频跟 16:9 横屏长视频同源双出的实测对比，特别想看封面构图和字幕怎么自适应不同画幅！",
         "likes": 53,
     },
     {
         "platform": PlatformId.CSDN,
         "author_name": "win_powershell_dev",
         "author_handle": "win_powershell_dev",
-        "content": "提醒一下：在 Windows PowerShell 5.1 默认控制台直接管道输出中文 JSON 时如果没配 UTF-8 可能会乱码，cli 里做了 `reconfigure` 吗？",
+        "content": "提醒一个小细节：在 Windows 终端导出带中文标题的 Markdown 稿件时如果默认编码不是 UTF-8 可能会乱码，建议在导出说明里提醒一下。",
         "likes": 22,
     },
     {
@@ -840,7 +925,9 @@ def _normalize_cjk_punctuation_and_paragraphs(text: str) -> str:
 
 
 def _derive_editorial_title(raw_title: str, polished_body: str, content_kind: str, style: str) -> str:
-    clean_t = polish_cjk_typography(re.sub(r"^#+\s*", "", (raw_title or "").strip())).strip(" 。.，,；;")
+    clean_t = _strip_emoji_for_title(
+        polish_cjk_typography(re.sub(r"^#+\s*", "", (raw_title or "").strip()))
+    ).strip(" 。.，,；;")
     is_cjk = bool(_POLISH_CJK_DETECT_RE.search(clean_t + polished_body))
 
     if not clean_t:
@@ -853,7 +940,9 @@ def _derive_editorial_title(raw_title: str, polished_body: str, content_kind: st
             "",
         )
         first_clause = re.split(r"[。！？!?\n；;]", first_line)[0].strip()
-        first_clause = re.sub(r"^(?:今天想聊聊|最近发现|分享一下|其实|关于)\s*", "", first_clause).strip(" ，,：:")
+        first_clause = _strip_emoji_for_title(
+            re.sub(r"^(?:今天想聊聊|最近发现|分享一下|其实|关于)\s*", "", first_clause)
+        ).strip(" ，,：:")
         if len(first_clause) > 26:
             clauses = [c.strip() for c in re.split(r"[，,]", first_clause) if c.strip()]
             first_clause = clauses[0][:26] if clauses else first_clause[:26]
@@ -1063,7 +1152,8 @@ def _parse_llm_polish_output(
         try:
             parsed = json.loads(candidate_json[start : end + 1])
             if isinstance(parsed, Mapping):
-                p_title = str(parsed.get("polished_title") or "").strip() or fallback_title
+                raw_p_title = _strip_emoji_for_title(str(parsed.get("polished_title") or "").strip())
+                p_title = raw_p_title or _strip_emoji_for_title(fallback_title) or "精选创作"
                 p_text = str(parsed.get("polished_text") or "").strip()
                 p_note = str(parsed.get("summary_note") or "").strip() or fallback_note
                 if p_text:
@@ -1075,7 +1165,7 @@ def _parse_llm_polish_output(
         except (ValueError, TypeError):
             pass
 
-    return fallback_title, polish_cjk_typography(cleaned), fallback_note
+    return _strip_emoji_for_title(fallback_title) or "精选创作", polish_cjk_typography(cleaned), fallback_note
 
 
 class ContentSpaceService:
@@ -1907,14 +1997,16 @@ class ContentSpaceService:
         if self._auto_seed:
             await self.ensure_seeded()
 
-        clean_title = self.settings.redact_text((title or "").strip())
-        clean_text = self.settings.redact_text((raw_text or "").strip())
-        if not clean_title and not clean_text:
+        raw_title_in = self.settings.redact_text((title or "").strip())
+        raw_text_in = self.settings.redact_text((raw_text or "").strip())
+        if not raw_title_in and not raw_text_in:
             raise ValueError("Either title or raw_text must be non-empty for content adaptation.")
+        clean_title = _strip_emoji_for_title(raw_title_in)
+        clean_text = raw_text_in
         if not clean_title:
             clean_title = "未命名跨模态创作"
         if not clean_text:
-            clean_text = clean_title
+            clean_text = raw_title_in or clean_title
 
         resolved_modality = _coerce_modality(source_modality)
         resolved_platforms = _coerce_platform_list(target_platforms, empty_means_all=False)
@@ -1947,6 +2039,16 @@ class ContentSpaceService:
             source_modality=resolved_modality,
             tags=clean_tags,
         )
+        # Strip pictographic Emoji from fields rendered onto Pillow CJK canvases (covers, XHS 3:4 cards, MP4 frames)
+        # so missing-glyph tofu boxes ('□') never appear on visual assets.
+        ir.title = _strip_emoji_for_title(ir.title) or clean_title
+        ir.core_thesis = _strip_emoji_for_title(ir.core_thesis)
+        ir.tags = [t for t in (_strip_emoji_for_title(tag) for tag in ir.tags) if t]
+        for sec in ir.sections:
+            sec.heading = _strip_emoji_for_title(sec.heading) or ir.title
+            sec.key_points = [kp for kp in (_strip_emoji_for_title(pt) for pt in sec.key_points) if kp]
+            sec.narration_text = _strip_emoji_for_title(sec.narration_text)
+
         if validated_assets:
             ir.source_assets = validated_assets
 
@@ -3009,7 +3111,8 @@ class ContentSpaceService:
 
         system_instruction = (
             "你是资深新媒体与创作者主编。请润色创作者原稿，严格只输出一个合法 JSON 对象（不要包裹多余解释）：\n"
-            '{"polished_title": "润色后的标题", "polished_text": "润色后的完整正文", "summary_note": "一句话说明润色亮点（36字以内）"}\n'
+            '{"polished_title": "润色后的纯文字标题（严禁包含任何Emoji表情符号）", "polished_text": "润色后的完整正文", "summary_note": "一句话说明润色亮点（36字以内）"}\n'
+            "注意：polished_title 必须是纯文字，绝对不要添加 ✨🔥🚀 等任何 Emoji（因为标题会直接用于封面图海报排版）；Emoji 仅可按需出现在正文中。\n"
             f"{kind_directives[resolved_kind]}\n"
             f"润色风格：{style_directives[resolved_style]}"
         )
