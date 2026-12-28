@@ -96,14 +96,19 @@ class ExternalMCPBridgeConfig(BaseModel):
 
 
 def _resolve_executable(command: str) -> str | None:
-    """Resolve executable path safely: explicit paths check filesystem; bare names check system PATH."""
+    """Resolve executable path safely while preserving virtualenv symlinks (e.g. .venv/bin/python)."""
     candidate = Path(command)
     if ".." in candidate.parts:
         return None
-    has_dir_part = candidate.is_absolute() or len(candidate.parts) > 1
+    has_dir_part = (
+        candidate.is_absolute()
+        or len(candidate.parts) > 1
+        or "/" in command
+        or "\\" in command
+    )
     if has_dir_part:
         if candidate.is_file():
-            return str(candidate.resolve())
+            return os.path.abspath(command)
         return shutil.which(command)
     return shutil.which(command)
 
