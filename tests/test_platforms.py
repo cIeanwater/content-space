@@ -1706,3 +1706,43 @@ def test_external_mcp_bridge_registry_atomic_write_and_corrupt_json_recovery(
     assert list(tmp_path.glob("*.tmp")) == []
 
 
+def test_resolve_executable_preserves_venv_symlinks_and_normalizes_relative_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from content_space.platforms.mcp_bridge import _resolve_executable
+
+    assert _resolve_executable("../bin/python") is None
+
+    target_bin = tmp_path / "base_python" / "python3"
+    target_bin.parent.mkdir(parents=True)
+    target_bin.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+    # Verify relative explicit path normalization uses abspath without Path.resolve()
+    monkeypatch.chdir(tmp_path)
+    resolved_rel = _resolve_executable("./base_python/python3")
+    assert resolved_rel == os.path.abspath("./base_python/python3")
+
+    # Verify symlinked virtualenv python path (.venv/bin/python) is NOT dereferenced
+    venv_bin_dir = tmp_path / ".venv" / "bin"
+    venv_bin_dir.mkdir(parents=True)
+    symlink_python = venv_bin_dir / "python"
+    try:
+        symlink_python.symlink_to(target_bin)
+    except OSError:
+        # Windows without Developer Mode / SeCreateSymbolicLinkPrivilege
+        def _fail_if_resolved(self: Path, strict: bool = False) -> Path:
+            raise AssertionError("_resolve_executable must not call Path.resolve()")
+
+        monkeypatch.setattr(Path, "resolve", _fail_if_resolved)
+        assert _resolve_executable(str(target_bin)) == os.path.abspath(str(target_bin))
+    else:
+        resolved_sym = _resolve_executable(str(symlink_python))
+        assert resolved_sym == os.path.abspath(str(symlink_python))
+        assert Path(resolved_sym).name == "python"
+        assert Path(resolved_sym).is_symlink()
+        assert resolved_sym != str(target_bin.resolve())
+
+

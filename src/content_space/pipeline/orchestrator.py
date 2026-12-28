@@ -892,7 +892,8 @@ class CrossModalOrchestrator:
                 yt_title = yt_title[:95] + "…"
 
         thesis = strip_markdown_to_plain(ir.core_thesis) or ir.title
-        tag_tokens = [f"#{re.sub(r'\s+', '', t)}" for t in ir.tags[:5] if re.sub(r"\s+", "", t)]
+        cleaned_tags = [re.sub(r"\s+", "", t) for t in ir.tags[:5]]
+        tag_tokens = [f"#{tag}" for tag in cleaned_tags if tag]
         if short_vertical and "#Shorts" not in tag_tokens:
             tag_tokens.insert(0, "#Shorts")
         hashtags = " ".join(tag_tokens)
