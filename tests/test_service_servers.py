@@ -2364,3 +2364,128 @@ def test_adapt_content_with_uploaded_image_and_video_source_assets(tmp_path: Pat
                     source_assets=[{"kind": "image", "path": "../.env"}],
                 )
             )
+
+
+def test_ux_audit_regressions_favicon_emoji_stripping_xhs_x_normalization_and_zero_jargon(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from content_space.contracts import AdaptedArtifact
+    from content_space.service import _normalize_artifact_for_platform_spec
+
+    # 1) GET /favicon.ico returns HTTP 200 (zero 404s in browser network log)
+    svc = _make_isolated_service(
+        tmp_path,
+        environ={"GEMINI_API_KEY": "dummy-ux-regression-credential"},
+        auto_seed=True,
+    )
+    app = create_web_app(service=svc)
+    try:
+        with TestClient(app) as client:
+            r_fav = client.get("/favicon.ico")
+            assert r_fav.status_code == 200
+            assert "image/svg+xml" in r_fav.headers["content-type"]
+            assert "<svg" in r_fav.text
+
+        # 2) Seeded content & simulated live comments contain zero internal developer jargon
+        dash = _run(svc.cs_get_dashboard())
+        sync_out = _run(svc.cs_sync_live_updates(simulate_live_events=True))
+        combined_user_facing_blob = json.dumps(
+            {
+                "seed_title": dash["contents"][0]["title"],
+                "seed_raw": dash["contents"][0]["raw_text"],
+                "seed_tags": dash["contents"][0]["tags"],
+                "synced_events": sync_out["sync_status"]["recent_events"],
+                "curated": sync_out["curated_feedback"],
+            },
+            ensure_ascii=False,
+        )
+        for dev_jargon in ("Content IR", "Canonical Content IR", "CostEstimatorGate", "PlatformRegistry"):
+            assert dev_jargon not in combined_user_facing_blob
+
+        # 3) Emoji stripping in cs_polish_content (even if live LLM returns ✨ in polished_title) & cs_adapt_content
+        emoji_llm = SimpleNamespace(
+            output_text=json.dumps(
+                {
+                    "polished_title": "极简创作：把时间还给内容✨🚀",
+                    "polished_text": "✨ 真正好的工具从不喧宾夺主。\n\n🚀 把精力聚焦在核心表达上。",
+                    "summary_note": "提炼了标题与段落节奏",
+                },
+                ensure_ascii=False,
+            ),
+            usage=SimpleNamespace(total_input_tokens=120, total_output_tokens=90),
+        )
+        mock_client = MagicMock()
+        mock_client.interactions.create.return_value = emoji_llm
+        with patch("google.genai.Client", return_value=mock_client):
+            pol = _run(
+                svc.cs_polish_content(
+                    raw_text="真正好的工具从不喧宾夺主",
+                    title="把时间还给内容✨",
+                    allow_live_api=True,
+                )
+            )
+            assert pol["polished_title"] == "极简创作：把时间还给内容"
+            assert "✨" not in pol["polished_title"]
+            assert "🚀" not in pol["polished_title"]
+
+        adapted = _run(
+            svc.cs_adapt_content(
+                title="把时间还给内容✨🔥",
+                raw_text="✨ 第一段核心观点：工具越简单，思考越自由。\n\n🚀 第二段：一键生成多端预览。",
+                target_platforms=["xiaohongshu", "bilibili", "zhihu", "x"],
+                video_tier="l0_script_bundle",
+                allow_live_api=False,
+            )
+        )
+        ir_adapted = adapted["content_ir"]
+        assert "✨" not in ir_adapted["title"] and "🔥" not in ir_adapted["title"]
+        assert "✨" not in ir_adapted["core_thesis"]
+        for art in adapted["artifacts"]:
+            assert "✨" not in art["title"] and "🔥" not in art["title"]
+            assert art["validation_passed"] is True, f"{art['platform']} warnings: {art['validation_warnings']}"
+
+        # 4) Xiaohongshu raw Markdown stripping & X bold double-numbering normalization
+        xhs_art = AdaptedArtifact(
+            content_id="ir_test",
+            platform=PlatformId.XIAOHONGSHU,
+            modality=Modality.VISUAL_CARDS,
+            title="**超长小红书标题测试：为什么极简创作工作流能把时间还给内容，**✨",
+            subtitle_or_hook="## **核心导读：** `极简` [查看详情](https://example.com)",
+            body_text="## 第一部分\n\n**标题：** 用 `极简` 方式做创作，不要 [外链](https://example.com)！\n\n#极简创作 #效率工具",
+            thread_items=["**图1：** `封面` 重点"],
+            tags=["#极简 创作", "**效率**"],
+            assets=next(a for a in dash["artifacts"] if a["platform"] == "xiaohongshu")["assets"],
+        )
+        _normalize_artifact_for_platform_spec(xhs_art, max_tags=10)
+        svc.platform_registry.validate_artifact(xhs_art)
+        assert xhs_art.validation_passed is True
+        assert xhs_art.validation_warnings == [], f"Unexpected XHS warnings: {xhs_art.validation_warnings}"
+        assert len(xhs_art.title) <= 20
+        assert not xhs_art.title.endswith(("，", "："))
+        assert "**" not in xhs_art.body_text and "`" not in xhs_art.body_text
+
+        x_art = AdaptedArtifact(
+            content_id="ir_test",
+            platform=PlatformId.X,
+            modality=Modality.MICRO_POST_THREAD,
+            title="**Thread Title**✨",
+            body_text="1/14 **1/5** **Key insight:** keep creator tools calm.",
+            thread_items=[
+                "1/14 **1/5** **Key insight:** keep creator tools calm.",
+                "**2/5** Second point with `clean` formatting.",
+                "(3/5) Third takeaway for multi-platform distribution.",
+            ],
+            tags=["AI", "Creator"],
+        )
+        _normalize_artifact_for_platform_spec(x_art, max_tags=5)
+        svc.platform_registry.validate_artifact(x_art)
+        assert x_art.validation_passed is True
+        assert x_art.validation_warnings == [], f"Unexpected X warnings: {x_art.validation_warnings}"
+        assert x_art.thread_items[0].startswith("1/3 Key insight:")
+        assert "**1/5**" not in x_art.thread_items[0]
+        assert all("**" not in item for item in x_art.thread_items)
+    finally:
+        svc.close()
