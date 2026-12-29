@@ -59,6 +59,7 @@ _SAFE_MEDIA_MIME_TYPES: dict[str, str] = {
     ".srt": "text/plain; charset=utf-8",
     ".vtt": "text/vtt; charset=utf-8",
     ".json": "application/json; charset=utf-8",
+    ".zip": "application/zip",
 }
 
 _FORBIDDEN_INTERNAL_FILENAMES: frozenset[str] = frozenset(
@@ -529,6 +530,37 @@ def create_web_app(
             path=str(resolved),
             media_type=media_type,
             headers=headers,
+        )
+
+    @app.get("/api/export-zip")
+    async def export_zip_endpoint(
+        content_id: str | None = Query(default=None, description="Optional Content IR identifier to export"),
+    ) -> Response:
+        try:
+            export_info = await svc.cs_export_zip(content_id=content_id)
+        except ValueError as exc:
+            msg = str(exc)
+            status = 404 if ("not found" in msg.lower() or "no adapted" in msg.lower()) else 400
+            return _redacted_error_json(status, msg)
+        except Exception as exc:
+            return _redacted_error_json(500, f"Failed to export ZIP archive: {exc}")
+
+        allowed_exports_dir = svc.settings.exports_dir.resolve()
+        zip_path = Path(str(export_info["zip_path"])).resolve(strict=False)
+        if not zip_path.is_relative_to(allowed_exports_dir) or _is_forbidden_internal_or_secret_file(zip_path):
+            return _redacted_error_json(403, "Access denied: export ZIP path outside sandbox.")
+        if not zip_path.is_file():
+            return _redacted_error_json(404, "Exported ZIP archive was not found.")
+
+        cid = re.sub(r"[^A-Za-z0-9_\-]", "_", str(export_info["content_id"])) or "bundle"
+        return FileResponse(
+            path=str(zip_path),
+            media_type="application/zip",
+            filename=f"content-space-{cid}.zip",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            },
         )
 
     return app

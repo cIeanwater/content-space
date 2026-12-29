@@ -523,7 +523,7 @@ def create_mcp_server(
     @mcp.tool(
         name="cs_update_routes",
         title="Update Multi-Model Routes & Antigravity Model Settings",
-        description="Configure Antigravity model (Hydrogen, Helium, Neon, Carbon) + thinking intensity (low, medium, high), presets, or custom routing rules.",
+        description="Configure Antigravity model (Hydrogen, Helium, Neon, Carbon) + thinking intensity (low, medium, high, xhigh), presets, or custom routing rules.",
     )
     async def cs_update_routes(
         routes: list[dict[str, Any]] | None = None,
@@ -735,6 +735,96 @@ def create_mcp_server(
             asset = payload["asset"]
             summary = (
                 f"Staged {asset['kind']} asset '{asset['id']}' ({asset['mime_type']}) -> {asset['path']}."
+            )
+            return _build_bounded_tool_result(summary, payload, svc.settings)
+        except Exception as exc:
+            return _error_tool_result(exc, svc.settings)
+
+    @mcp.tool(
+        name="cs_refine_artifact",
+        title="AI Refine Single-Platform Artifact",
+        description="Rewrite or refine a single platform's adapted artifact according to a natural-language instruction and re-validate platform constraints.",
+    )
+    async def cs_refine_artifact(
+        artifact_id: str,
+        instruction: str,
+        allow_live_api: bool = True,
+    ) -> CallToolResult:
+        try:
+            payload = await svc.cs_refine_artifact(
+                artifact_id=artifact_id,
+                instruction=instruction,
+                allow_live_api=allow_live_api,
+            )
+            art = payload["artifact"]
+            summary = (
+                f"Refined {art['platform']} artifact '{art['id']}' via {payload['model_used']}: "
+                f"{payload['summary_note']}"
+            )
+            return _build_bounded_tool_result(summary, payload, svc.settings)
+        except Exception as exc:
+            return _error_tool_result(exc, svc.settings)
+
+    @mcp.tool(
+        name="cs_export_zip",
+        title="Export Multi-Platform Asset Bundle (.zip)",
+        description="Package all adapted platform copy, manifests, PNG covers/cards, WAV podcast audio, and MP4 video files for a Content IR into a single organized ZIP archive.",
+    )
+    async def cs_export_zip(content_id: str | None = None) -> CallToolResult:
+        try:
+            payload = await svc.cs_export_zip(content_id=content_id)
+            summary = (
+                f"Exported {payload['file_count']} files ({payload['size_bytes']} bytes) "
+                f"for '{payload['content_id']}' -> {payload['zip_path']}."
+            )
+            return _build_bounded_tool_result(summary, payload, svc.settings)
+        except Exception as exc:
+            return _error_tool_result(exc, svc.settings)
+
+    @mcp.tool(
+        name="cs_ping_model",
+        title="Ping Model Connectivity & Latency",
+        description="Test connectivity and measure latency (ms) for the active or specified Antigravity model and thinking intensity (low, medium, high, xhigh).",
+    )
+    async def cs_ping_model(
+        model: str | None = None,
+        thinking_level: str | None = None,
+        allow_live_api: bool = True,
+    ) -> CallToolResult:
+        try:
+            payload = await svc.cs_ping_model(
+                model=model,
+                thinking_level=thinking_level,
+                allow_live_api=allow_live_api,
+            )
+            mode_str = "live" if payload["live_connected"] else "local-fallback"
+            summary = (
+                f"Model ping OK ({mode_str}): model={payload['model_used']}, "
+                f"thinking={payload['thinking_level']}, latency={payload['latency_ms']} ms."
+            )
+            return _build_bounded_tool_result(summary, payload, svc.settings)
+        except Exception as exc:
+            return _error_tool_result(exc, svc.settings)
+
+    @mcp.tool(
+        name="cs_launch_platform_studio",
+        title="Launch Platform Studio Portal & Copy Co-Pilot",
+        description="Resolve direct creator portal URLs (publish, comments, analytics, home), X prefilled tweet intent URL, and copy-ready adapted draft fields for any of the 8 platforms.",
+    )
+    async def cs_launch_platform_studio(
+        platform: str,
+        destination: str = "publish",
+        artifact_id: str | None = None,
+    ) -> CallToolResult:
+        try:
+            payload = await svc.cs_launch_platform_studio(
+                platform=platform,
+                destination=destination,
+                artifact_id=artifact_id,
+            )
+            summary = (
+                f"Platform portal ready for {payload['platform']} ({payload['destination']}): "
+                f"{payload['target_url']} (assets={payload['asset_count']})."
             )
             return _build_bounded_tool_result(summary, payload, svc.settings)
         except Exception as exc:

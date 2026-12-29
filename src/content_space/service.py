@@ -22,9 +22,13 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import threading
+import time
 from typing import Any
 from urllib.parse import quote, quote_plus
+from uuid import uuid4
+import zipfile
 
 from PIL import Image, ImageOps
 from pydantic import ValidationError
@@ -57,6 +61,7 @@ from content_space.core import (
 )
 from content_space.core.router import (
     DEFAULT_MODEL_MODE_CONFIG,
+    MODEL_TOKEN_RATES_PER_1M,
     normalize_thinking_level,
     polish_cjk_typography,
     resolve_antigravity_model,
@@ -70,8 +75,12 @@ from content_space.engagement import (
     x_weighted_length,
 )
 from content_space.pipeline import ContentIRParser, CrossModalOrchestrator
-from content_space.pipeline.orchestrator import sanitize_xiaohongshu_text
-from content_space.pipeline.visual_renderer import ASSET_PREVIEW_MAX_BYTES, encode_preview_data_url
+from content_space.pipeline.orchestrator import sanitize_xiaohongshu_text, strip_raw_urls
+from content_space.pipeline.visual_renderer import (
+    ASSET_PREVIEW_MAX_BYTES,
+    clean_cjk_punctuation,
+    encode_preview_data_url,
+)
 from content_space.platforms import (
     PLATFORM_STUDIO_URLS,
     ExternalMCPBridgeConfig,
@@ -295,19 +304,30 @@ def _normalize_artifact_for_platform_spec(artifact: AdaptedArtifact, max_tags: i
     if max_tags >= 0 and len(artifact.tags) > max_tags:
         artifact.tags = artifact.tags[:max_tags]
 
+    artifact.title = clean_cjk_punctuation(artifact.title, strip_trailing_weak=True)
+    artifact.subtitle_or_hook = clean_cjk_punctuation(artifact.subtitle_or_hook)
+    artifact.body_text = clean_cjk_punctuation(artifact.body_text)
+    if artifact.show_notes:
+        artifact.show_notes = clean_cjk_punctuation(artifact.show_notes)
+    if artifact.thread_items:
+        artifact.thread_items = [clean_cjk_punctuation(item) for item in artifact.thread_items]
+
     if artifact.platform == PlatformId.XIAOHONGSHU:
         clean_xhs_title = _strip_emoji_for_title(_strip_xhs_raw_markdown(artifact.title))
-        clean_xhs_title = re.sub(r"\s+", " ", clean_xhs_title).strip()
+        clean_xhs_title = clean_cjk_punctuation(
+            re.sub(r"\s+", " ", clean_xhs_title).strip(),
+            strip_trailing_weak=True,
+        )
         if len(clean_xhs_title) > 20:
             clean_xhs_title = clean_xhs_title[:20].rstrip(" ，,：:；;、—-｜|.!！?？")
         else:
             clean_xhs_title = clean_xhs_title.rstrip(" ，,：:；;、—-｜|.")
         artifact.title = clean_xhs_title or "核心干货图卡拆解"
-        artifact.subtitle_or_hook = _strip_xhs_raw_markdown(artifact.subtitle_or_hook)[:100]
-        artifact.body_text = _strip_xhs_raw_markdown(artifact.body_text)
+        artifact.subtitle_or_hook = clean_cjk_punctuation(_strip_xhs_raw_markdown(artifact.subtitle_or_hook))[:100]
+        artifact.body_text = clean_cjk_punctuation(_strip_xhs_raw_markdown(artifact.body_text))[:1000]
         if artifact.thread_items:
             artifact.thread_items = [
-                _strip_xhs_raw_markdown(item)
+                clean_cjk_punctuation(_strip_xhs_raw_markdown(item))
                 for item in artifact.thread_items
                 if _strip_xhs_raw_markdown(item)
             ]
@@ -325,12 +345,17 @@ def _normalize_artifact_for_platform_spec(artifact: AdaptedArtifact, max_tags: i
     raw_items = list(artifact.thread_items) if artifact.thread_items else [artifact.body_text or artifact.title]
     stripped_segments: list[str] = []
     for item in raw_items:
-        no_num = _strip_x_tweet_prefix_and_markdown(item)
+        no_num = clean_cjk_punctuation(_strip_x_tweet_prefix_and_markdown(item))
         if no_num:
             stripped_segments.append(no_num)
 
     if not stripped_segments:
-        stripped_segments = [_truncate_x_weighted(_strip_x_tweet_prefix_and_markdown(artifact.title) or "Key insights.", 220)]
+        stripped_segments = [
+            _truncate_x_weighted(
+                clean_cjk_punctuation(_strip_x_tweet_prefix_and_markdown(artifact.title)) or "Key insights.",
+                220,
+            )
+        ]
 
     expanded: list[str] = []
     for idx, seg in enumerate(stripped_segments):
@@ -350,8 +375,18 @@ def _normalize_artifact_for_platform_spec(artifact: AdaptedArtifact, max_tags: i
 
     artifact.thread_items = numbered
     artifact.body_text = numbered[0]
-    artifact.subtitle_or_hook = _truncate_x_weighted(_strip_x_tweet_prefix_and_markdown(artifact.subtitle_or_hook) or numbered[0], 240)
-    artifact.title = _truncate_x_weighted(_strip_emoji_for_title(_strip_x_tweet_prefix_and_markdown(artifact.title)) or "Thread", 260)
+    artifact.subtitle_or_hook = _truncate_x_weighted(
+        clean_cjk_punctuation(_strip_x_tweet_prefix_and_markdown(artifact.subtitle_or_hook)) or numbered[0],
+        240,
+    )
+    artifact.title = _truncate_x_weighted(
+        clean_cjk_punctuation(
+            _strip_emoji_for_title(_strip_x_tweet_prefix_and_markdown(artifact.title)),
+            strip_trailing_weak=True,
+        )
+        or "Thread",
+        260,
+    )
     return artifact
 
 
@@ -662,6 +697,71 @@ _UI_ROUTE_PRESET_ALIASES: dict[str, str] = {
     "openai_saver": "openai_mini",
 }
 
+_PLATFORM_PORTAL_URLS: dict[PlatformId, dict[str, str]] = {
+    PlatformId.ZHIHU: {
+        "publish": "https://zhuanlan.zhihu.com/write",
+        "comments": "https://www.zhihu.com/creator/manage/comment",
+        "analytics": "https://www.zhihu.com/creator/analytics/work/article",
+        "home": "https://www.zhihu.com",
+    },
+    PlatformId.XIAOHONGSHU: {
+        "publish": "https://creator.xiaohongshu.com/publish/publish",
+        "comments": "https://creator.xiaohongshu.com/comment",
+        "analytics": "https://creator.xiaohongshu.com/statistics/data-analysis",
+        "home": "https://www.xiaohongshu.com/explore",
+    },
+    PlatformId.BILIBILI: {
+        "publish": "https://member.bilibili.com/platform/upload/video/frame",
+        "comments": "https://member.bilibili.com/platform/comment/article",
+        "analytics": "https://member.bilibili.com/platform/data-up/index",
+        "home": "https://www.bilibili.com",
+    },
+    PlatformId.X: {
+        "publish": "https://x.com/compose/post",
+        "comments": "https://x.com/notifications/mentions",
+        "analytics": "https://x.com/i/account_analytics",
+        "home": "https://x.com/home",
+    },
+    PlatformId.CSDN: {
+        "publish": "https://mp.csdn.net/mp_blog/creation/editor",
+        "comments": "https://mp.csdn.net/mp_blog/manage/comment",
+        "analytics": "https://mp.csdn.net/mp_blog/analysis/article",
+        "home": "https://www.csdn.net",
+    },
+    PlatformId.WECHAT_MP: {
+        "publish": "https://mp.weixin.qq.com",
+        "comments": "https://mp.weixin.qq.com",
+        "analytics": "https://mp.weixin.qq.com",
+        "home": "https://mp.weixin.qq.com",
+    },
+    PlatformId.XIAOYUZHOU: {
+        "publish": "https://podcaster.xiaoyuzhoufm.com",
+        "comments": "https://podcaster.xiaoyuzhoufm.com",
+        "analytics": "https://podcaster.xiaoyuzhoufm.com",
+        "home": "https://www.xiaoyuzhoufm.com",
+    },
+    PlatformId.YOUTUBE: {
+        "publish": "https://studio.youtube.com",
+        "comments": "https://studio.youtube.com/comments",
+        "analytics": "https://studio.youtube.com/analytics",
+        "home": "https://www.youtube.com",
+    },
+}
+
+_PORTAL_DESTINATION_ALIASES: dict[str, str] = {
+    "publish": "publish",
+    "editor": "publish",
+    "create": "publish",
+    "comments": "comments",
+    "comment": "comments",
+    "inbox": "comments",
+    "analytics": "analytics",
+    "stats": "analytics",
+    "data": "analytics",
+    "home": "home",
+    "index": "home",
+}
+
 
 def _coerce_platform(value: PlatformId | str) -> PlatformId:
     if isinstance(value, PlatformId):
@@ -921,7 +1021,7 @@ def _normalize_cjk_punctuation_and_paragraphs(text: str) -> str:
     joined = "\n\n".join(out_blocks).strip()
     if is_cjk and joined and not joined.endswith("```") and joined[-1] not in "。！？…~～）)】」』\"'":
         joined += "。"
-    return polish_cjk_typography(joined)
+    return clean_cjk_punctuation(polish_cjk_typography(joined))
 
 
 def _derive_editorial_title(raw_title: str, polished_body: str, content_kind: str, style: str) -> str:
@@ -1130,17 +1230,119 @@ def _build_editorial_polish_fallback(
     return polished_title, final_text, note
 
 
+def _sanitize_title_candidate(raw: str) -> str:
+    """Clean a candidate title to pure Emoji-free, double-punctuation-free editorial text."""
+    s = _strip_emoji_for_title(raw or "")
+    s = re.sub(r"^\s*(?:[-*•\d.)]+|(?:观点洞察型|故事共鸣型|干货直给型|备选\s*\d+)\s*[:：｜|-]\s*)", "", s)
+    s = s.strip().strip("\"'“”‘’")
+    s = clean_cjk_punctuation(polish_cjk_typography(s), strip_trailing_weak=True)
+    s = re.sub(r"\s+", " ", s).strip(" 。.，,；;：:")
+    return s[:68].rstrip(" ，,；;：:—-｜|")
+
+
+def _build_title_suggestions(
+    *,
+    raw_title: str,
+    polished_title: str,
+    polished_body: str,
+    content_kind: str,
+) -> list[str]:
+    """Synthesize 3 distinct, high-craft, Emoji-free alternative titles (观点洞察型 / 故事共鸣型 / 干货直给型)."""
+    is_cjk = bool(_POLISH_CJK_DETECT_RE.search(f"{raw_title} {polished_title} {polished_body}"))
+    base_seed = _sanitize_title_candidate(raw_title) or _sanitize_title_candidate(polished_title)
+    core_topic = re.split(r"[：:｜|—?？!！]", base_seed)[0].strip() if base_seed else ""
+
+    if not core_topic or len(core_topic) < 2:
+        first_line = next(
+            (
+                re.sub(r"^(?:#+\s*|[-*•✦>\d.)\s]+)", "", ln).strip()
+                for ln in polished_body.splitlines()
+                if ln.strip() and not ln.strip().startswith("```")
+            ),
+            "",
+        )
+        clause = re.split(r"[。！？!?；;，,]", first_line)[0].strip()
+        core_topic = _sanitize_title_candidate(clause)[:18] or ("高效创作工作流" if is_cjk else "Creator Workflow")
+
+    if is_cjk and len(core_topic) > 18:
+        core_topic = core_topic[:18].rstrip("的与和及在把将")
+    elif not is_cjk and len(core_topic) > 42:
+        core_topic = core_topic[:42].rsplit(" ", 1)[0]
+
+    if not is_cjk:
+        candidates = [
+            f"Why {core_topic} Changes Everything About Creative Leverage",
+            f"Stop Repeating Manual Busywork: My Honest Take on {core_topic}",
+            (
+                f"{core_topic}: 3 Actionable Steps You Can Ship Today"
+                if content_kind != "video"
+                else f"Inside {core_topic}: The 3-Minute Practical Breakdown"
+            ),
+            f"The Quiet Architecture Behind {core_topic}",
+        ]
+    else:
+        if content_kind == "video":
+            candidates = [
+                f"{core_topic}：真正拉开差距的底层逻辑",
+                f"踩过无数坑才想通：{core_topic}其实可以很轻松",
+                f"一文讲透{core_topic}：3 个可直接照搬的关键动作",
+                f"重新理解{core_topic}：给创作者的极简实战拆解",
+            ]
+        elif content_kind == "image_text":
+            candidates = [
+                f"{core_topic}：被大多数人忽略的核心变量",
+                f"告别反复内耗：{core_topic}带给我的真实改变",
+                f"{core_topic}实操清单｜建议收藏的 3 步落地法",
+                f"把复杂留给系统：{core_topic}的高效打开方式",
+            ]
+        else:
+            candidates = [
+                f"{core_topic}：真正决定效率上限的底层逻辑",
+                f"少做无用功之后，我重新理解了{core_topic}",
+                f"{core_topic}落地指南：从核心思路到关键抓手",
+                f"回归表达本质：{core_topic}的极简实践方法",
+            ]
+
+    norm_primary = _sanitize_title_candidate(polished_title).lower()
+    unique: list[str] = []
+    seen_lower: set[str] = {norm_primary} if norm_primary else set()
+    for cand in candidates:
+        clean_cand = _sanitize_title_candidate(cand)
+        if clean_cand and clean_cand.lower() not in seen_lower:
+            seen_lower.add(clean_cand.lower())
+            unique.append(clean_cand)
+        if len(unique) == 3:
+            break
+
+    while len(unique) < 3:
+        idx = len(unique) + 1
+        extra = (
+            _sanitize_title_candidate(f"{core_topic}：第 {idx} 视角深度拆解")
+            if is_cjk
+            else _sanitize_title_candidate(f"{core_topic} — Perspective {idx}")
+        )
+        if extra and extra.lower() not in seen_lower:
+            seen_lower.add(extra.lower())
+            unique.append(extra)
+        else:
+            break
+
+    return unique[:3]
+
+
 def _parse_llm_polish_output(
     raw_llm_output: str,
     *,
     fallback_title: str,
     fallback_text: str,
     fallback_note: str,
-) -> tuple[str, str, str]:
+    fallback_suggestions: list[str] | None = None,
+) -> tuple[str, str, str, list[str]]:
     """Parse JSON or structured LLM polish output cleanly, never leaking fences or debug prefixes."""
+    default_suggestions = list(fallback_suggestions or [])
     cleaned = (raw_llm_output or "").strip()
     if not cleaned:
-        return fallback_title, fallback_text, fallback_note
+        return fallback_title, fallback_text, fallback_note, default_suggestions[:3]
 
     # Strip optional ```json ... ``` wrapper
     fence_match = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", cleaned, re.IGNORECASE)
@@ -1152,20 +1354,223 @@ def _parse_llm_polish_output(
         try:
             parsed = json.loads(candidate_json[start : end + 1])
             if isinstance(parsed, Mapping):
-                raw_p_title = _strip_emoji_for_title(str(parsed.get("polished_title") or "").strip())
-                p_title = raw_p_title or _strip_emoji_for_title(fallback_title) or "精选创作"
+                raw_p_title = _sanitize_title_candidate(str(parsed.get("polished_title") or ""))
+                p_title = raw_p_title or _sanitize_title_candidate(fallback_title) or "精选创作"
                 p_text = str(parsed.get("polished_text") or "").strip()
                 p_note = str(parsed.get("summary_note") or "").strip() or fallback_note
+
+                parsed_suggs: list[str] = []
+                seen_sugg: set[str] = {p_title.lower()}
+                raw_suggs = parsed.get("title_suggestions")
+                if isinstance(raw_suggs, list):
+                    for item in raw_suggs:
+                        clean_item = _sanitize_title_candidate(str(item or ""))
+                        if clean_item and clean_item.lower() not in seen_sugg:
+                            seen_sugg.add(clean_item.lower())
+                            parsed_suggs.append(clean_item)
+                        if len(parsed_suggs) == 3:
+                            break
+                for fb_item in default_suggestions:
+                    clean_fb = _sanitize_title_candidate(fb_item)
+                    if len(parsed_suggs) >= 3:
+                        break
+                    if clean_fb and clean_fb.lower() not in seen_sugg:
+                        seen_sugg.add(clean_fb.lower())
+                        parsed_suggs.append(clean_fb)
+
                 if p_text:
                     return (
-                        polish_cjk_typography(p_title)[:80],
-                        polish_cjk_typography(p_text),
-                        polish_cjk_typography(p_note)[:160],
+                        p_title[:80],
+                        clean_cjk_punctuation(polish_cjk_typography(p_text)),
+                        clean_cjk_punctuation(polish_cjk_typography(p_note))[:160],
+                        parsed_suggs[:3],
                     )
         except (ValueError, TypeError):
             pass
 
-    return _strip_emoji_for_title(fallback_title) or "精选创作", polish_cjk_typography(cleaned), fallback_note
+    clean_fb_title = _sanitize_title_candidate(fallback_title) or "精选创作"
+    return (
+        clean_fb_title,
+        clean_cjk_punctuation(polish_cjk_typography(cleaned)),
+        fallback_note,
+        default_suggestions[:3],
+    )
+
+
+_REFINE_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
+_FENCED_CODE_EXTRACT_RE = re.compile(r"(`{3,}|~{3,})[\w.+-]*\n[\s\S]*?\1")
+
+
+def _apply_deterministic_artifact_refinement(
+    artifact: AdaptedArtifact,
+    ir: CanonicalContentIR,
+    instruction: str,
+    platform_display_name: str,
+) -> tuple[str, str, str, list[str], str, str]:
+    """Deterministic single-platform natural-language refinement for offline & fallback operation.
+
+    Returns ``(title, subtitle_or_hook, body_text, thread_items, show_notes, summary_note)``.
+    """
+    low_inst = instruction.lower()
+    base_title = clean_cjk_punctuation(_strip_emoji_for_title(artifact.title), strip_trailing_weak=True)
+    base_hook = clean_cjk_punctuation(artifact.subtitle_or_hook or ir.core_thesis or base_title)
+    base_body = clean_cjk_punctuation(artifact.body_text)
+    base_threads = [clean_cjk_punctuation(t) for t in artifact.thread_items if t.strip()]
+    base_notes = clean_cjk_punctuation(artifact.show_notes)
+    thesis = clean_cjk_punctuation(ir.core_thesis or base_hook or base_title)
+
+    is_concise = any(
+        k in low_inst for k in ("精炼", "精简", "简短", "浓缩", "缩短", "简洁", "concise", "shorter", "brief", "tight")
+    )
+    is_casual = any(
+        k in low_inst
+        for k in ("口语", "亲切", "接地气", "自然", "轻松", "真诚", "温暖", "casual", "friendly", "conversational", "warm")
+    )
+    is_deep = any(
+        k in low_inst
+        for k in ("深度", "专业", "硬核", "架构", "逻辑", "严谨", "深刻", "deep", "technical", "analytical", "professional")
+    )
+    is_bilingual = any(
+        k in low_inst for k in ("双语", "中英", "英文", "英语", "bilingual", "english")
+    )
+    is_engaging = any(
+        k in low_inst for k in ("吸睛", "网感", "钩子", "悬念", "互动", "爆款", "hook", "engaging", "punchy")
+    )
+
+    core_topic = re.split(r"[：:｜|—]", base_title)[0].strip() or base_title
+    preserved_fences = [m.group(0) for m in _FENCED_CODE_EXTRACT_RE.finditer(base_body)]
+    body_no_fence = _FENCED_CODE_EXTRACT_RE.sub("", base_body).strip()
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", body_no_fence) if p.strip()]
+
+    new_title = base_title
+    new_hook = base_hook
+    new_body = base_body
+    new_threads = list(base_threads)
+    new_notes = base_notes
+
+    if is_concise:
+        new_title = core_topic if len(core_topic) >= 4 else base_title
+        new_hook = thesis[:84]
+        kept_paras: list[str] = []
+        for p in paragraphs[:5]:
+            if p.startswith(("#", "[TOC]", ">", "- ", "• ", "* ", "00:00", "⏱️")):
+                kept_paras.append(p)
+            else:
+                first_sent = re.split(r"(?<=[。！？!?])\s*", p)[0].strip()
+                if first_sent:
+                    kept_paras.append(first_sent)
+        new_body = "\n\n".join(kept_paras) if kept_paras else body_no_fence[:420]
+        if preserved_fences and "```" not in new_body:
+            new_body = f"{new_body}\n\n{preserved_fences[0]}"
+        if new_threads:
+            new_threads = [
+                re.split(r"(?<=[。！？.!?])\s*", _strip_x_tweet_prefix_and_markdown(t))[0]
+                for t in new_threads[:4]
+                if _strip_x_tweet_prefix_and_markdown(t)
+            ]
+        note = f"已为 {platform_display_name} 精炼句式与段落密度，聚焦最核心结论。"
+    elif is_casual:
+        if artifact.platform == PlatformId.XIAOHONGSHU:
+            new_title = f"{core_topic[:14]}真心分享"[:20]
+        elif len(core_topic) <= 22:
+            new_title = f"聊聊{core_topic}：少走弯路的真实体会"
+        new_hook = f"用最真诚的大白话聊聊：{thesis[:88]}"
+        warm_intro = f"和大家掏心窝聊一句：{thesis.rstrip('。！？')}。把复杂的套路放下之后，整个体验反而顺畅多了。"
+        warm_outro = "你平时在类似场景里会怎么处理？欢迎在评论区像朋友一样聊聊你的做法。"
+        core_mid = "\n\n".join(paragraphs[:4]) if paragraphs else body_no_fence
+        new_body = f"{warm_intro}\n\n{core_mid}\n\n{warm_outro}"
+        if preserved_fences and "```" not in new_body:
+            new_body = f"{new_body}\n\n{preserved_fences[0]}"
+        if new_threads:
+            new_threads = [
+                f"Real talk on {core_topic}: {thesis[:140]}",
+                *[_strip_x_tweet_prefix_and_markdown(t) for t in new_threads[1:]],
+            ]
+        note = f"已将 {platform_display_name} 稿件调整为更亲切自然的口语化表达。"
+    elif is_deep:
+        if artifact.platform == PlatformId.XIAOHONGSHU:
+            new_title = f"{core_topic[:14]}底层逻辑"[:20]
+        elif len(core_topic) <= 24:
+            new_title = f"{core_topic}：系统性拆解与工程边界判断"
+        new_hook = f"第一性原理视角：{thesis[:96]}"
+        deep_section = (
+            "## 深层机制与权衡边界\n\n"
+            f"- **结构性杠杆**：围绕「{core_topic}」，最核心的收益来自将高频重复决策标准化，从而把认知预算集中于高价值判断。\n"
+            "- **实践检验标准**：衡量一套方案是否成熟，关键看它在边界场景下能否保持低摩擦与确定性输出。"
+        )
+        if artifact.platform == PlatformId.XIAOHONGSHU:
+            deep_section = (
+                f"📌 底层逻辑补充：围绕「{core_topic}」，核心是把重复动作标准化，把精力留给真正的审美与判断。"
+            )
+        new_body = f"{base_body}\n\n{deep_section}"
+        if new_threads:
+            new_threads = [
+                *[_strip_x_tweet_prefix_and_markdown(t) for t in new_threads],
+                f"First-principles takeaway on {core_topic}: standardize mechanical steps so creative judgment compounds.",
+            ]
+        note = f"已为 {platform_display_name} 强化第一性原理论证与深层方法论拆解。"
+    elif is_bilingual:
+        if artifact.platform == PlatformId.XIAOHONGSHU:
+            new_title = f"{core_topic[:12]}中英笔记"[:20]
+        elif len(core_topic) <= 24:
+            new_title = f"{core_topic}｜Bilingual Key Insights"
+        bilingual_summary = (
+            "## Bilingual Summary · 双语核心提要\n\n"
+            f"- **CN 核心洞察**：{thesis}\n"
+            f"- **EN Key Takeaway**: Focus on high-leverage creative judgment around \"{core_topic}\" while automating repetitive cross-platform formatting."
+        )
+        if artifact.platform == PlatformId.XIAOHONGSHU:
+            bilingual_summary = (
+                f"🌐 Bilingual Takeaway：围绕「{core_topic}」把精力留给核心表达 — Focus on authentic ideas, automate the rest."
+            )
+        new_hook = f"{thesis[:70]} | Focus on authentic ideas & high-leverage workflows."
+        new_body = f"{base_body}\n\n{bilingual_summary}"
+        if new_threads:
+            new_threads = [
+                f"{core_topic} (中英双语): {thesis[:110]} — Focus on creative judgment, automate formatting.",
+                *[_strip_x_tweet_prefix_and_markdown(t) for t in new_threads[1:]],
+            ]
+        note = f"已为 {platform_display_name} 补充中英双语核心洞察与表达对照。"
+    elif is_engaging:
+        if artifact.platform == PlatformId.XIAOHONGSHU:
+            new_title = f"{core_topic[:13]}太香了"[:20]
+        elif len(core_topic) <= 22:
+            new_title = f"为什么高手都在重构{core_topic}？3 个反直觉真相"
+        new_hook = f"90% 的人容易忽略的关键转折：{thesis[:88]}"
+        hook_lead = f"先看一个反直觉的事实：{thesis.rstrip('。！？')}。"
+        cta_tail = "你在实践中最有感触的是哪一点？欢迎在评论区留下你的观点！"
+        new_body = f"{hook_lead}\n\n{base_body}\n\n{cta_tail}"
+        if new_threads:
+            new_threads = [
+                f"Most creators overlook this shift in {core_topic}: {thesis[:140]}",
+                *[_strip_x_tweet_prefix_and_markdown(t) for t in new_threads[1:]],
+            ]
+        note = f"已强化 {platform_display_name} 开篇悬念钩子与结尾互动召唤。"
+    else:
+        focus_clean = clean_cjk_punctuation(_strip_emoji_for_title(instruction), strip_trailing_weak=True)[:32]
+        if artifact.platform != PlatformId.XIAOHONGSHU and len(core_topic) <= 20 and focus_clean:
+            new_title = f"{core_topic}：{focus_clean[:18]}"
+        addon = (
+            f"💡 补充重点（{focus_clean}）：结合「{core_topic}」的核心脉络，建议优先从最贴近日常高频痛点的环节切入落地。"
+            if artifact.platform == PlatformId.XIAOHONGSHU
+            else f"## 延伸聚焦：{focus_clean}\n\n围绕「{core_topic}」，结合上述核心论点进一步落地时，最关键的是保持主线清晰并根据受众反馈持续迭代。"
+        )
+        new_body = f"{base_body}\n\n{addon}"
+        if new_threads:
+            new_threads = [
+                *[_strip_x_tweet_prefix_and_markdown(t) for t in new_threads],
+                f"Key focus ({focus_clean}): apply {core_topic} iteratively with real audience feedback.",
+            ]
+        note = f"已按指令「{focus_clean}」对 {platform_display_name} 单平台内容完成定向微调。"
+
+    return (
+        clean_cjk_punctuation(_strip_emoji_for_title(new_title), strip_trailing_weak=True) or base_title,
+        clean_cjk_punctuation(new_hook),
+        clean_cjk_punctuation(polish_cjk_typography(new_body)),
+        new_threads,
+        new_notes,
+        clean_cjk_punctuation(note)[:140],
+    )
 
 
 class ContentSpaceService:
@@ -1187,6 +1592,10 @@ class ContentSpaceService:
         "cs_get_platform_feed",
         "cs_polish_content",
         "cs_stage_media",
+        "cs_refine_artifact",
+        "cs_export_zip",
+        "cs_ping_model",
+        "cs_launch_platform_studio",
     )
 
     def __init__(
@@ -2039,15 +2448,25 @@ class ContentSpaceService:
             source_modality=resolved_modality,
             tags=clean_tags,
         )
-        # Strip pictographic Emoji from fields rendered onto Pillow CJK canvases (covers, XHS 3:4 cards, MP4 frames)
-        # so missing-glyph tofu boxes ('□') never appear on visual assets.
-        ir.title = _strip_emoji_for_title(ir.title) or clean_title
-        ir.core_thesis = _strip_emoji_for_title(ir.core_thesis)
-        ir.tags = [t for t in (_strip_emoji_for_title(tag) for tag in ir.tags) if t]
+        # Strip pictographic Emoji & awkward double punctuation from fields rendered onto Pillow CJK canvases
+        ir.title = clean_cjk_punctuation(_strip_emoji_for_title(ir.title) or clean_title, strip_trailing_weak=True)
+        ir.core_thesis = clean_cjk_punctuation(_strip_emoji_for_title(ir.core_thesis))
+        ir.tags = [
+            t
+            for t in (clean_cjk_punctuation(_strip_emoji_for_title(tag), strip_trailing_weak=True) for tag in ir.tags)
+            if t
+        ]
         for sec in ir.sections:
-            sec.heading = _strip_emoji_for_title(sec.heading) or ir.title
-            sec.key_points = [kp for kp in (_strip_emoji_for_title(pt) for pt in sec.key_points) if kp]
-            sec.narration_text = _strip_emoji_for_title(sec.narration_text)
+            sec.heading = clean_cjk_punctuation(
+                _strip_emoji_for_title(sec.heading) or ir.title,
+                strip_trailing_weak=True,
+            )
+            sec.key_points = [
+                kp
+                for kp in (clean_cjk_punctuation(_strip_emoji_for_title(pt)) for pt in sec.key_points)
+                if kp
+            ]
+            sec.narration_text = clean_cjk_punctuation(_strip_emoji_for_title(sec.narration_text))
 
         if validated_assets:
             ir.source_assets = validated_assets
@@ -3096,6 +3515,12 @@ class ContentSpaceService:
             content_kind=resolved_kind,
             style=resolved_style,
         )
+        fb_suggestions = _build_title_suggestions(
+            raw_title=clean_title,
+            polished_title=fb_title,
+            polished_body=fb_text,
+            content_kind=resolved_kind,
+        )
 
         style_directives = {
             "natural": "自然流畅：去AI腔与生硬套话，改善句子衔接、标点与段落呼吸感，忠实保留作者原本语气。",
@@ -3111,8 +3536,10 @@ class ContentSpaceService:
 
         system_instruction = (
             "你是资深新媒体与创作者主编。请润色创作者原稿，严格只输出一个合法 JSON 对象（不要包裹多余解释）：\n"
-            '{"polished_title": "润色后的纯文字标题（严禁包含任何Emoji表情符号）", "polished_text": "润色后的完整正文", "summary_note": "一句话说明润色亮点（36字以内）"}\n'
-            "注意：polished_title 必须是纯文字，绝对不要添加 ✨🔥🚀 等任何 Emoji（因为标题会直接用于封面图海报排版）；Emoji 仅可按需出现在正文中。\n"
+            '{"polished_title": "主推荐纯文字标题（严禁任何Emoji）", '
+            '"title_suggestions": ["观点洞察型备选标题", "故事共鸣型备选标题", "干货直给型备选标题"], '
+            '"polished_text": "润色后的完整正文", "summary_note": "一句话说明润色亮点（36字以内）"}\n'
+            "注意：polished_title 与 title_suggestions 中的 3 个备选标题都必须是纯文字且互不重复，绝对不要添加 ✨🔥🚀 等任何 Emoji（标题会用于封面海报排版）；Emoji 仅可按需出现在正文中。\n"
             f"{kind_directives[resolved_kind]}\n"
             f"润色风格：{style_directives[resolved_style]}"
         )
@@ -3124,6 +3551,7 @@ class ContentSpaceService:
         sentinel_fallback = json.dumps(
             {
                 "polished_title": fb_title,
+                "title_suggestions": fb_suggestions,
                 "polished_text": fb_text,
                 "summary_note": fb_note,
             },
@@ -3141,16 +3569,32 @@ class ContentSpaceService:
             thinking_level=resolved_thinking,
         )
 
-        polished_title, polished_text, summary_note = _parse_llm_polish_output(
+        polished_title, polished_text, summary_note, title_suggestions = _parse_llm_polish_output(
             llm_raw,
             fallback_title=fb_title,
             fallback_text=fb_text,
             fallback_note=fb_note,
+            fallback_suggestions=fb_suggestions,
         )
+        if len(title_suggestions) < 3:
+            extra_pool = _build_title_suggestions(
+                raw_title=clean_title,
+                polished_title=polished_title,
+                polished_body=polished_text,
+                content_kind=resolved_kind,
+            )
+            seen_low = {polished_title.lower(), *(s.lower() for s in title_suggestions)}
+            for cand in extra_pool:
+                if cand.lower() not in seen_low:
+                    seen_low.add(cand.lower())
+                    title_suggestions.append(cand)
+                if len(title_suggestions) == 3:
+                    break
 
         return self._redact_out(
             {
                 "polished_title": polished_title,
+                "title_suggestions": title_suggestions[:3],
                 "polished_text": polished_text,
                 "summary_note": summary_note,
                 "model_used": model_used,
@@ -3262,6 +3706,502 @@ class ContentSpaceService:
         )
         return self._redact_out({"asset": asset.model_dump(mode="json")})
 
+    async def cs_refine_artifact(
+        self,
+        artifact_id: str,
+        instruction: str,
+        allow_live_api: bool = True,
+        model: str | None = None,
+        thinking_level: str | None = None,
+    ) -> dict[str, Any]:
+        """Tool 16: Natural-language AI refinement of a single platform's AdaptedArtifact."""
+        if self._auto_seed:
+            await self.ensure_seeded()
+
+        clean_id = (artifact_id or "").strip()
+        if not clean_id:
+            raise ValueError("artifact_id is required.")
+        clean_instruction = self.settings.redact_text((instruction or "").strip())
+        if not clean_instruction:
+            raise ValueError("instruction must be non-empty.")
+
+        existing = self.store.get_artifact(clean_id)
+        if existing is None:
+            raise ValueError(f"Artifact not found: {self.settings.redact_text(clean_id)}")
+
+        parent_ir = self.store.get_content_ir(existing.content_id)
+        if parent_ir is None:
+            parent_ir = self.ir_parser.parse(
+                title=existing.title or "精选内容",
+                raw_text=existing.body_text or existing.subtitle_or_hook or existing.title,
+                source_modality=existing.modality,
+                tags=list(existing.tags),
+            )
+            parent_ir.id = existing.content_id
+
+        spec = self.platform_registry.get_spec(existing.platform)
+        mode_cfg = self._get_model_mode_config()
+        if model is not None and str(model).strip():
+            resolved_model = resolve_antigravity_model(model)
+        elif mode_cfg["mode"] == "antigravity":
+            resolved_model = mode_cfg["model"]
+        else:
+            resolved_model = self.router.resolve_route(TaskCapability.DEEP_REWRITE, existing.platform).model
+
+        resolved_thinking = (
+            normalize_thinking_level(thinking_level)
+            if (thinking_level is not None and str(thinking_level).strip())
+            else mode_cfg["thinking_level"]
+        )
+
+        fb_title, fb_hook, fb_body, fb_threads, fb_notes, fb_note = _apply_deterministic_artifact_refinement(
+            existing,
+            parent_ir,
+            clean_instruction,
+            spec.display_name,
+        )
+        fallback_json = json.dumps(
+            {
+                "title": fb_title,
+                "subtitle_or_hook": fb_hook,
+                "body_text": fb_body,
+                "thread_items": fb_threads,
+                "show_notes": fb_notes,
+                "summary_note": fb_note,
+            },
+            ensure_ascii=False,
+        )
+
+        formatting_rules = "；".join(spec.formatting_notes)
+        sys_prompt = (
+            f"你是 {spec.display_name} 资深主编。请严格按照创作者的微调指令，仅对当前单平台稿件进行定向改写，严格只输出一个合法 JSON 对象：\n"
+            '{"title": "微调后的纯文字标题（无Emoji）", "subtitle_or_hook": "开篇导语或钩子", '
+            '"body_text": "微调后的完整正文", "thread_items": ["若为X串推或小红书分页文案则填数组，否则空数组"], '
+            '"show_notes": "若为播客或视频章节时间轴则保留00:00起始递增时间戳，否则空字符串", "summary_note": "一句话说明微调亮点（36字以内）"}\n'
+            f"平台约束：标题上限 {spec.title_max_length} 字，正文上限 {spec.body_max_length} 字；{formatting_rules}"
+        )
+        user_prompt = (
+            f"微调指令：{clean_instruction}\n\n"
+            f"当前平台：{spec.display_name} ({existing.platform.value})\n"
+            f"当前标题：{existing.title}\n"
+            f"当前导语：{existing.subtitle_or_hook}\n"
+            f"当前串推/分页：{json.dumps(existing.thread_items, ensure_ascii=False)}\n"
+            f"当前章节时间轴：\n{existing.show_notes}\n\n"
+            f"当前正文：\n{existing.body_text}"
+        )
+
+        llm_raw, model_used, cost = await self.router.generate_text(
+            prompt=user_prompt,
+            system_instruction=sys_prompt,
+            capability=TaskCapability.DEEP_REWRITE,
+            platform=existing.platform,
+            allow_live_api=bool(allow_live_api),
+            fallback_fn=lambda _p: fallback_json,
+            model=resolved_model,
+            thinking_level=resolved_thinking,
+        )
+
+        ref_title, ref_hook, ref_body, ref_threads, ref_notes, summary_note = (
+            fb_title,
+            fb_hook,
+            fb_body,
+            fb_threads,
+            fb_notes,
+            fb_note,
+        )
+        cleaned_raw = (llm_raw or "").strip()
+        fence_m = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", cleaned_raw, re.IGNORECASE)
+        cand_json = fence_m.group(1).strip() if fence_m else cleaned_raw
+        if "{" in cand_json and "}" in cand_json:
+            s_idx = cand_json.find("{")
+            e_idx = cand_json.rfind("}")
+            try:
+                parsed = json.loads(cand_json[s_idx : e_idx + 1])
+                if isinstance(parsed, Mapping):
+                    cand_t = _sanitize_title_candidate(str(parsed.get("title") or ""))
+                    if cand_t:
+                        ref_title = cand_t
+                    if isinstance(parsed.get("subtitle_or_hook"), str) and str(parsed["subtitle_or_hook"]).strip():
+                        ref_hook = clean_cjk_punctuation(str(parsed["subtitle_or_hook"]).strip())
+                    if isinstance(parsed.get("body_text"), str) and str(parsed["body_text"]).strip():
+                        ref_body = clean_cjk_punctuation(polish_cjk_typography(str(parsed["body_text"]).strip()))
+                    if isinstance(parsed.get("thread_items"), list):
+                        parsed_threads = [
+                            clean_cjk_punctuation(str(it).strip())
+                            for it in parsed["thread_items"]
+                            if str(it).strip()
+                        ]
+                        if parsed_threads:
+                            ref_threads = parsed_threads
+                    if isinstance(parsed.get("show_notes"), str) and str(parsed["show_notes"]).strip():
+                        ref_notes = clean_cjk_punctuation(str(parsed["show_notes"]).strip())
+                    if isinstance(parsed.get("summary_note"), str) and str(parsed["summary_note"]).strip():
+                        summary_note = clean_cjk_punctuation(str(parsed["summary_note"]).strip())[:140]
+            except (ValueError, TypeError):
+                pass
+
+        updated = existing.model_copy(deep=True)
+        updated.title = self.settings.redact_text(ref_title)[: spec.title_max_length] or existing.title
+        updated.subtitle_or_hook = self.settings.redact_text(ref_hook)[:240]
+        updated.body_text = self.settings.redact_text(ref_body)
+
+        # Platform-specific structural guarantees & re-compilation
+        if updated.platform == PlatformId.CSDN:
+            if not updated.body_text.lstrip().startswith("[TOC]"):
+                updated.body_text = f"[TOC]\n\n{updated.body_text}"
+            if "```" not in updated.body_text and "~~~" not in updated.body_text:
+                orig_fences = [m.group(0) for m in _FENCED_CODE_EXTRACT_RE.finditer(existing.body_text)]
+                if orig_fences:
+                    updated.body_text = f"{updated.body_text}\n\n{orig_fences[0]}"
+
+        elif updated.platform in (PlatformId.YOUTUBE, PlatformId.XIAOYUZHOU, PlatformId.BILIBILI):
+            if ref_notes and "00:00" in ref_notes:
+                updated.show_notes = self.settings.redact_text(ref_notes)
+            else:
+                updated.show_notes = existing.show_notes
+            if updated.platform == PlatformId.YOUTUBE and "00:00" not in updated.body_text and updated.show_notes:
+                updated.body_text = f"{updated.body_text}\n\nChapters:\n{updated.show_notes}"
+
+        elif updated.platform == PlatformId.WECHAT_MP:
+            raw_for_wechat = updated.body_text
+            updated.rendered_html = self.orchestrator.visual_renderer.compile_wechat_html(
+                parent_ir,
+                adapted_body=raw_for_wechat,
+            )
+            updated.body_text = clean_cjk_punctuation(strip_raw_urls(raw_for_wechat))
+            wx_dir = self.settings.media_dir / updated.content_id / PlatformId.WECHAT_MP.value
+            if wx_dir.is_dir():
+                (wx_dir / "wechat_article.html").write_text(updated.rendered_html, encoding="utf-8")
+
+        elif updated.platform == PlatformId.X:
+            if ref_threads:
+                updated.thread_items = [self.settings.redact_text(t) for t in ref_threads]
+            else:
+                raw_paras = [p.strip() for p in re.split(r"\n{2,}|\n---\n", updated.body_text) if p.strip()]
+                updated.thread_items = raw_paras if raw_paras else [updated.body_text]
+
+        elif ref_threads:
+            updated.thread_items = [self.settings.redact_text(t) for t in ref_threads]
+
+        if updated.platform != PlatformId.X and len(updated.body_text) > spec.body_max_length:
+            updated.body_text = updated.body_text[: spec.body_max_length - 1].rstrip() + "…"
+
+        _normalize_artifact_for_platform_spec(updated, spec.max_tags)
+        self.platform_registry.validate_artifact(updated)
+        if not updated.validation_passed and updated.platform in (PlatformId.YOUTUBE, PlatformId.XIAOYUZHOU):
+            # Restore canonical 00:00 chapters if an LLM edit produced out-of-order timestamps
+            updated.show_notes = existing.show_notes
+            if updated.platform == PlatformId.YOUTUBE and "00:00" not in updated.body_text and existing.show_notes:
+                updated.body_text = f"{strip_raw_urls(ref_body)}\n\nChapters:\n{existing.show_notes}"
+            self.platform_registry.validate_artifact(updated)
+
+        updated.model_used = model_used
+        updated.actual_cost_usd = round(float(existing.actual_cost_usd or 0.0) + float(cost or 0.0), 6)
+
+        with self._state_lock:
+            self.store.save_artifact(updated)
+            self._upsert_post_activities_for_artifacts([updated])
+            all_for_ir = [
+                a.model_dump(mode="json")
+                for a in self.store.list_artifacts(content_id=updated.content_id)
+            ]
+
+        return self._redact_out(
+            {
+                "artifact": updated.model_dump(mode="json"),
+                "artifacts": all_for_ir,
+                "summary_note": summary_note,
+                "model_used": model_used,
+                "thinking_level": resolved_thinking,
+            }
+        )
+
+    async def cs_export_zip(self, content_id: str | None = None) -> dict[str, Any]:
+        """Tool 17: Export all platform artifacts & media files for a Content IR into a single organized `.zip`."""
+        if self._auto_seed:
+            await self.ensure_seeded()
+
+        ir: CanonicalContentIR | None = None
+        if content_id is not None and str(content_id).strip():
+            req_cid = str(content_id).strip()
+            if not _REFINE_SAFE_ID_RE.match(req_cid):
+                raise ValueError("Invalid content_id format: only alphanumeric, underscore, and hyphen characters are allowed.")
+            ir = self.store.get_content_ir(req_cid)
+            raw_artifacts = self.store.list_artifacts(content_id=req_cid)
+            if ir is None and not raw_artifacts:
+                raise ValueError(f"Content not found: {self.settings.redact_text(req_cid)}")
+            cid = req_cid
+        else:
+            latest_irs = self.store.list_content_irs(limit=1)
+            if latest_irs:
+                ir = latest_irs[0]
+                cid = ir.id
+                raw_artifacts = self.store.list_artifacts(content_id=cid)
+            else:
+                any_arts = self.store.list_artifacts(limit=8)
+                if not any_arts:
+                    raise ValueError("No adapted content available to export.")
+                cid = any_arts[0].content_id
+                raw_artifacts = self.store.list_artifacts(content_id=cid)
+
+        if not _REFINE_SAFE_ID_RE.match(cid):
+            raise ValueError("Refusing ZIP export for unsafe content_id.")
+        if not raw_artifacts:
+            raise ValueError(f"No adapted artifacts found for content_id: {self.settings.redact_text(cid)}")
+
+        # Deduplicate to latest artifact per platform in canonical PlatformId order
+        latest_by_plat: dict[PlatformId, AdaptedArtifact] = {}
+        for art in raw_artifacts:
+            if art.platform not in latest_by_plat:
+                latest_by_plat[art.platform] = art
+        ordered_artifacts = [latest_by_plat[pid] for pid in PlatformId if pid in latest_by_plat]
+
+        exports_root = self.settings.exports_dir.resolve()
+        exports_root.mkdir(parents=True, exist_ok=True)
+        zip_path = (exports_root / f"content_space_{cid}.zip").resolve()
+        if zip_path.parent != exports_root:
+            raise ValueError("Refusing ZIP creation outside exports_dir.")
+
+        staging_dir = exports_root / f"_zip_stage_{uuid4().hex[:10]}"
+        tmp_zip_path = exports_root / f"_tmp_{uuid4().hex[:10]}_{cid}.zip"
+        file_count = 0
+
+        try:
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            platform_manifest_entries: list[dict[str, Any]] = []
+
+            with zipfile.ZipFile(tmp_zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for art in ordered_artifacts:
+                    connector = self.platform_registry.get_connector(art.platform)
+                    pub_res = connector.export_ready_bundle(art, staging_dir)
+                    bundle_path = Path(pub_res.destination).resolve()
+                    plat_folder = art.platform.value
+                    plat_files_added: list[str] = []
+
+                    for fpath in sorted(bundle_path.rglob("*")):
+                        if not fpath.is_file():
+                            continue
+                        if _is_forbidden_source_asset_path(str(fpath)):
+                            continue
+                        rel_inside_plat = fpath.relative_to(bundle_path).as_posix()
+                        arcname = f"{plat_folder}/{rel_inside_plat}"
+                        if fpath.suffix.lower() in (".md", ".txt", ".html", ".htm", ".json"):
+                            safe_txt = self.settings.redact_text(fpath.read_text(encoding="utf-8", errors="replace"))
+                            zf.writestr(arcname, safe_txt.encode("utf-8"))
+                        else:
+                            zf.write(fpath, arcname=arcname)
+                        plat_files_added.append(arcname)
+                        file_count += 1
+
+                    platform_manifest_entries.append(
+                        {
+                            "platform": art.platform.value,
+                            "artifact_id": art.id,
+                            "modality": art.modality.value,
+                            "title": self.settings.redact_text(art.title),
+                            "validation_passed": art.validation_passed,
+                            "files": plat_files_added,
+                        }
+                    )
+
+                doc_title = self.settings.redact_text(ir.title if ir is not None else ordered_artifacts[0].title)
+                root_manifest = {
+                    "content_id": cid,
+                    "title": doc_title,
+                    "exported_at": utc_now_iso(),
+                    "platform_count": len(ordered_artifacts),
+                    "platforms": platform_manifest_entries,
+                }
+                zf.writestr(
+                    "manifest.json",
+                    (json.dumps(root_manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                )
+                file_count += 1
+
+                readme_lines = [
+                    f"# Content Space 多平台全量素材导出包 — {doc_title}",
+                    "",
+                    f"- **Content ID**: `{cid}`",
+                    f"- **包含平台数**: {len(ordered_artifacts)} 个平台独立子目录",
+                    f"- **导出时间**: `{root_manifest['exported_at']}`",
+                    "",
+                    "## 目录结构",
+                    "",
+                ]
+                for entry in platform_manifest_entries:
+                    readme_lines.append(
+                        f"- `{entry['platform']}/` — {entry['title']}（共 {len(entry['files'])} 个排版与媒体文件）"
+                    )
+                zf.writestr("README_发布总览.md", ("\n".join(readme_lines) + "\n").encode("utf-8"))
+                file_count += 1
+
+            tmp_zip_path.replace(zip_path)
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            if tmp_zip_path.exists():
+                try:
+                    tmp_zip_path.unlink()
+                except OSError:
+                    pass
+
+        size_bytes = int(zip_path.stat().st_size)
+        safe_q_cid = quote(cid, safe="_-")
+        return self._redact_out(
+            {
+                "content_id": cid,
+                "zip_path": str(zip_path),
+                "download_url": f"/api/export-zip?content_id={safe_q_cid}",
+                "file_count": file_count,
+                "size_bytes": size_bytes,
+            }
+        )
+
+    async def cs_ping_model(
+        self,
+        model: str | None = None,
+        thinking_level: str | None = None,
+        allow_live_api: bool = True,
+    ) -> dict[str, Any]:
+        """Tool 18: Test active or specified model connectivity & response latency in ms (strictly zero secrets)."""
+        mode_cfg = self._get_model_mode_config()
+        if model is not None and str(model).strip():
+            raw_m = str(model).strip()
+            if raw_m.lower() in MODEL_TOKEN_RATES_PER_1M:
+                resolved_model = raw_m.lower()
+            else:
+                resolved_model = resolve_antigravity_model(raw_m)
+        elif mode_cfg["mode"] == "antigravity":
+            resolved_model = mode_cfg["model"]
+        else:
+            resolved_model = self.router.resolve_route(TaskCapability.DEEP_REWRITE).model
+
+        resolved_thinking = (
+            normalize_thinking_level(thinking_level)
+            if (thinking_level is not None and str(thinking_level).strip())
+            else mode_cfg["thinking_level"]
+        )
+
+        t0 = time.perf_counter()
+        _reply, model_used, _cost = await self.router.generate_text(
+            prompt="Connectivity ping: reply with OK.",
+            system_instruction="Reply with the single word OK.",
+            capability=TaskCapability.FAST_TRIAGE,
+            platform=None,
+            allow_live_api=bool(allow_live_api),
+            fallback_fn=lambda _p: "OK",
+            model=resolved_model,
+            thinking_level=resolved_thinking,
+        )
+        latency_ms = round(max(0.1, (time.perf_counter() - t0) * 1000.0), 1)
+        live_connected = (
+            bool(allow_live_api)
+            and "(local-fallback)" not in model_used
+            and not model_used.strip().lower().startswith("local")
+        )
+
+        if live_connected:
+            msg = f"实时模型 {model_used} 响应正常（思考强度：{resolved_thinking}，延迟 {latency_ms:.1f} ms）。"
+        elif not allow_live_api:
+            msg = f"本地确定性引擎就绪（目标配置：{resolved_model} / {resolved_thinking}，延迟 {latency_ms:.1f} ms）。"
+        else:
+            msg = f"未启用实时密钥或端点离线，已自动就绪本地确定性兜底引擎（{resolved_model} / {resolved_thinking}，延迟 {latency_ms:.1f} ms）。"
+
+        return self._redact_out(
+            {
+                "ok": True,
+                "model_used": model_used,
+                "thinking_level": resolved_thinking,
+                "live_connected": live_connected,
+                "latency_ms": latency_ms,
+                "message": msg,
+            }
+        )
+
+    async def cs_launch_platform_studio(
+        self,
+        platform: PlatformId | str,
+        destination: str = "publish",
+        artifact_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Tool 19: Resolve direct web portal URLs, X intent prefill URL, and copy-ready fields for a platform."""
+        if self._auto_seed:
+            await self.ensure_seeded()
+
+        plat = _coerce_platform(platform)
+        raw_dest = (destination or "publish").strip().lower() or "publish"
+        resolved_dest = _PORTAL_DESTINATION_ALIASES.get(raw_dest)
+        if resolved_dest is None:
+            raise ValueError(
+                f"Unsupported destination {destination!r}; expected 'publish', 'comments', 'analytics', or 'home'."
+            )
+
+        matched_artifact: AdaptedArtifact | None = None
+        if artifact_id is not None and str(artifact_id).strip():
+            clean_aid = str(artifact_id).strip()
+            candidate = self.store.get_artifact(clean_aid)
+            if candidate is None:
+                raise ValueError(f"Artifact not found: {self.settings.redact_text(clean_aid)}")
+            if candidate.platform == plat:
+                matched_artifact = candidate
+            else:
+                siblings = self.store.list_artifacts(content_id=candidate.content_id, platform=plat, limit=1)
+                matched_artifact = siblings[0] if siblings else None
+
+        if matched_artifact is None:
+            latest_irs = self.store.list_content_irs(limit=1)
+            if latest_irs:
+                ir_arts = self.store.list_artifacts(content_id=latest_irs[0].id, platform=plat, limit=1)
+                if ir_arts:
+                    matched_artifact = ir_arts[0]
+            if matched_artifact is None:
+                any_plat_arts = self.store.list_artifacts(platform=plat, limit=1)
+                if any_plat_arts:
+                    matched_artifact = any_plat_arts[0]
+
+        all_urls = dict(_PLATFORM_PORTAL_URLS[plat])
+        target_url = all_urls[resolved_dest]
+        prefilled_url = ""
+        title_to_copy = ""
+        body_to_copy = ""
+        tags_to_copy = ""
+        asset_count = 0
+
+        if matched_artifact is not None:
+            title_to_copy = self.settings.redact_text(matched_artifact.title or "")
+            if plat == PlatformId.X and matched_artifact.thread_items:
+                body_to_copy = self.settings.redact_text("\n\n".join(matched_artifact.thread_items))
+                first_tweet = self.settings.redact_text(matched_artifact.thread_items[0].strip())
+            else:
+                body_to_copy = self.settings.redact_text(
+                    matched_artifact.body_text or matched_artifact.rendered_html or ""
+                )
+                first_tweet = self.settings.redact_text(
+                    (matched_artifact.body_text or matched_artifact.title or "").strip()
+                )
+
+            tags_to_copy = self.settings.redact_text(
+                " ".join(f"#{t.lstrip('#')}" for t in matched_artifact.tags if t and t.strip())
+            )
+            asset_count = len(matched_artifact.assets)
+
+            if plat == PlatformId.X and first_tweet:
+                prefilled_url = f"https://x.com/intent/tweet?text={quote(first_tweet, safe='')}"
+
+        return self._redact_out(
+            {
+                "platform": plat.value,
+                "destination": resolved_dest,
+                "target_url": target_url,
+                "prefilled_url": prefilled_url,
+                "all_urls": all_urls,
+                "title_to_copy": title_to_copy,
+                "body_to_copy": body_to_copy,
+                "tags_to_copy": tags_to_copy,
+                "asset_count": asset_count,
+            }
+        )
+
     # ------------------------------------------------------------------
     # Unified Dynamic Tool Dispatcher (MCP + FastAPI REST + CLI)
     # ------------------------------------------------------------------
@@ -3292,6 +4232,10 @@ class ContentSpaceService:
             "cs_get_platform_feed": self.cs_get_platform_feed,
             "cs_polish_content": self.cs_polish_content,
             "cs_stage_media": self.cs_stage_media,
+            "cs_refine_artifact": self.cs_refine_artifact,
+            "cs_export_zip": self.cs_export_zip,
+            "cs_ping_model": self.cs_ping_model,
+            "cs_launch_platform_studio": self.cs_launch_platform_studio,
         }
 
         if clean_name not in handlers:
