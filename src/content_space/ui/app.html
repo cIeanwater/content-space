@@ -7,6 +7,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2314151a'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='system-ui,sans-serif' font-size='13' font-weight='700' fill='%23ffffff'%3ECS%3C/text%3E%3C/svg%3E" />
   <style>
     :root {
+      color-scheme: light;
       --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
       --font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
 
@@ -47,6 +48,7 @@
     }
 
     [data-theme="dark"] {
+      color-scheme: dark;
       --color-bg-canvas: #090b10;
       --color-background-primary: #11141d;
       --color-background-secondary: #171b26;
@@ -363,6 +365,15 @@
     [data-theme="dark"] .plat-dot[data-plat="x"] {
       background: #f1f5f9 !important;
       box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.22);
+    }
+
+    [data-theme="dark"] .plat-pill.active .plat-dot[data-plat="x"] {
+      background: currentColor !important;
+      box-shadow: none;
+    }
+
+    [data-theme="dark"] .plat-name-pill[data-plat="x"] {
+      color: var(--color-text-primary) !important;
     }
 
     /* Calm Shimmer Loading Skeletons */
@@ -1137,6 +1148,14 @@
       display: block;
     }
 
+    .preview-card-thumb.is-video-thumb {
+      background: #0c101c;
+    }
+
+    .preview-card-thumb.is-video-thumb img {
+      object-fit: contain;
+    }
+
     /* Differentiated Native Platform Card Faces */
     .preview-face-zhihu {
       width: 100%;
@@ -1293,7 +1312,7 @@
 
     .preview-wechat-banner {
       width: 100%;
-      height: 84px;
+      height: 86px;
       background: linear-gradient(135deg, #0f172a 0%, #14532d 100%);
       position: relative;
       overflow: hidden;
@@ -1854,6 +1873,13 @@
       line-height: 1.78;
       color: var(--color-text-primary);
       word-break: break-word;
+      border-radius: 14px;
+      overflow: hidden;
+    }
+
+    [data-theme="dark"] .wechat-rich-content {
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
     }
 
     .wechat-footnotes {
@@ -2618,11 +2644,12 @@
     }
 
     .portal-asset-tile {
-      border-radius: 9px;
+      border-radius: 10px;
       overflow: hidden;
       border: 1px solid var(--color-border-primary);
       background: var(--color-background-secondary);
       aspect-ratio: 4 / 3;
+      padding: 5px;
       position: relative;
       display: flex;
       align-items: center;
@@ -2632,7 +2659,8 @@
     .portal-asset-tile img {
       width: 100%;
       height: 100%;
-      object-fit: cover;
+      object-fit: contain;
+      border-radius: 6px;
       display: block;
     }
 
@@ -5707,6 +5735,12 @@
         return softenCreatorDisplayText(w);
       }
 
+      function stripLeadingThreadNumber(text) {
+        return String(text === null || text === undefined ? "" : text)
+          .replace(/^\s*(?:\[\s*\d+\s*\/\s*\d+\s*\]|\d+\s*\/\s*\d+)(?:[\s.:：·•-]*)/, "")
+          .trim();
+      }
+
       function resolveCardPreviewVisual(pid, art) {
         var assets = asArray(art.assets);
         var imgAssets = assets.filter(function (a) { return Boolean(a && a.kind === "image"); });
@@ -5720,7 +5754,8 @@
           var xThreads = asArray(art.thread_items)
             .map(function (t) { return softenCreatorDisplayText(String(t || "").trim()); })
             .filter(Boolean);
-          var firstTweet = xThreads[0] || softenCreatorDisplayText(String(art.body_text || art.subtitle_or_hook || art.title || "").trim());
+          var rawFirstTweet = xThreads[0] || softenCreatorDisplayText(String(art.body_text || art.subtitle_or_hook || art.title || "").trim());
+          var firstTweet = stripLeadingThreadNumber(rawFirstTweet) || rawFirstTweet;
           var threadCount = Math.max(1, xThreads.length);
           var handle = metric.account_handle || "@content_space";
           return (
@@ -5784,13 +5819,13 @@
             '<div class="preview-card-thumb">' +
               '<div class="preview-face-csdn">' +
                 '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">' +
-                  '<div style="display:inline-flex;align-items:center;gap:4px;">' +
-                    '<span style="width:6px;height:6px;border-radius:50%;background:#fc5531;"></span>' +
-                    '<span style="width:6px;height:6px;border-radius:50%;background:#f59e0b;"></span>' +
-                    '<span style="width:6px;height:6px;border-radius:50%;background:#22c55e;"></span>' +
-                    '<span class="mono" style="font-size:10.5px;color:#93a4c3;margin-left:4px;">[TOC] tech.md</span>' +
+                  '<div style="display:inline-flex;align-items:center;gap:4px;min-width:0;overflow:hidden;">' +
+                    '<span style="width:6px;height:6px;border-radius:50%;background:#fc5531;flex-shrink:0;"></span>' +
+                    '<span style="width:6px;height:6px;border-radius:50%;background:#f59e0b;flex-shrink:0;"></span>' +
+                    '<span style="width:6px;height:6px;border-radius:50%;background:#22c55e;flex-shrink:0;"></span>' +
+                    '<span class="mono" style="font-size:10.5px;color:#93a4c3;margin-left:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">[TOC] tech.md</span>' +
                   "</div>" +
-                  '<span class="mono" style="font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(252,85,49,0.22);color:#ff8b6b;">&lt;/&gt; 技术博文</span>' +
+                  '<span class="mono" style="font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(252,85,49,0.22);color:#ff8b6b;white-space:nowrap;flex-shrink:0;">&lt;/&gt; 技术博文</span>' +
                 "</div>" +
                 '<div class="preview-csdn-code" style="white-space:pre-line;">' + escapeHtml(csdnLinesHtml || "目录与技术实践解析") + "</div>" +
                 '<div class="mono" style="font-size:10px;color:#7f92b5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
@@ -5835,13 +5870,13 @@
               '<div class="preview-face-wechat">' +
                 '<div class="preview-wechat-banner">' +
                   (thumbUrl ? '<img src="' + escapeAttr(thumbUrl) + '" alt="' + escapeAttr(art.title || "") + '" />' : "") +
+                  '<span class="preview-card-badge-overlay" style="right:7px;bottom:7px;">2.35:1 图文</span>' +
                 "</div>" +
                 '<div class="preview-wechat-strip">' +
                   '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;font-weight:500;">' + escapeHtml(wcDigest) + "</span>" +
                   '<span style="color:#07c160;font-weight:600;flex-shrink:0;">公众号</span>' +
                 "</div>" +
               "</div>" +
-              '<span class="preview-card-badge-overlay" style="bottom:48px;">2.35:1 图文</span>' +
             "</div>"
           );
         }
@@ -5873,7 +5908,7 @@
           var vidBadge = vidAsset ? ("▶ 视频 " + formatShortMediaDuration(vidDur)) : "▶ 分镜预览";
           if (thumbUrl) {
             return (
-              '<div class="preview-card-thumb" style="background:#0d1017;">' +
+              '<div class="preview-card-thumb is-video-thumb">' +
                 '<img src="' + escapeAttr(thumbUrl) + '" alt="' + escapeAttr(art.title || "") + '" />' +
                 '<span class="preview-video-play">▶</span>' +
                 '<span class="preview-card-badge-overlay">' + escapeHtml(vidBadge) + "</span>" +
@@ -6112,7 +6147,7 @@
           var pm = getPlatformMeta(p);
           return (
             '<button type="button" class="plat-pill' + (p === pid ? " active" : "") + '" data-action="modal-select-platform" data-platform="' + escapeAttr(p) + '">' +
-              '<span style="width:7px;height:7px;border-radius:50%;background:' + escapeAttr(p === pid ? "currentColor" : pm.accent) + '"></span>' +
+              '<span class="plat-dot" data-plat="' + escapeAttr(p) + '" style="width:7px;height:7px;background:' + escapeAttr(p === pid ? "currentColor" : pm.accent) + '"></span>' +
               "<span>" + escapeHtml(pm.name) + "</span>" +
             "</button>"
           );
@@ -6320,7 +6355,7 @@
             "</div>" +
             '<div class="xhs-carousel">' +
               visualInner +
-              '<span class="xhs-counter">' + (idx + 1) + "/" + slides.length + "</span>" +
+              (!cur.url ? '<span class="xhs-counter">' + (idx + 1) + "/" + slides.length + "</span>" : "") +
               (slides.length > 1
                 ? '<button type="button" class="xhs-nav-btn prev" data-action="xhs-slide" data-dir="-1" data-total="' + slides.length + '">‹</button>' +
                   '<button type="button" class="xhs-nav-btn next" data-action="xhs-slide" data-dir="1" data-total="' + slides.length + '">›</button>'
@@ -6816,7 +6851,8 @@
         if (art) {
           if (pid === "x" && asArray(art.thread_items).length) {
             previewBodyStr = asArray(art.thread_items).map(function (t, i) {
-              return "[" + (i + 1) + "/" + art.thread_items.length + "] " + softenCreatorDisplayText(t);
+              var cleanItem = stripLeadingThreadNumber(softenCreatorDisplayText(t)) || softenCreatorDisplayText(t);
+              return "[" + (i + 1) + "/" + art.thread_items.length + "] " + cleanItem;
             }).join("\n\n");
           } else {
             previewBodyStr = softenCreatorDisplayText(art.body_text || art.subtitle_or_hook || "");
@@ -7172,7 +7208,7 @@
           '<div class="comment-card">' +
             '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">' +
               '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">' +
-                '<span class="pill" style="font-weight:600;color:' + escapeAttr(pMeta.accent) + ';">' + escapeHtml(pMeta.name) + "</span>" +
+                '<span class="pill plat-name-pill" data-plat="' + escapeAttr(item.platform) + '" style="font-weight:600;color:' + escapeAttr(pMeta.accent) + ';">' + escapeHtml(pMeta.name) + "</span>" +
                 "<strong>" + escapeHtml(item.author_name) + "</strong>" +
                 '<span class="pill pill-brand">' + escapeHtml(item.value_category) + "</span>" +
                 '<span style="font-size:12px;color:var(--color-text-muted);">👍 ' + formatCompactNum(item.likes) + " · " + escapeHtml(relTime) + "</span>" +
@@ -7208,7 +7244,7 @@
             '<button type="button" class="metric-filter-pill' + (isSel ? " active" : "") + '" data-action="filter-engage-platform" data-platform="' + escapeAttr(pid) + '">' +
               '<div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">' +
                 '<span style="font-weight:650;font-size:13px;display:inline-flex;align-items:center;gap:5px;color:var(--color-text-primary);">' +
-                  '<span style="width:7px;height:7px;border-radius:50%;background:' + escapeAttr(meta.accent) + ';"></span>' +
+                  '<span class="plat-dot" data-plat="' + escapeAttr(pid) + '" style="width:7px;height:7px;background:' + escapeAttr(meta.accent) + ';"></span>' +
                   escapeHtml(meta.name) +
                 "</span>" +
                 '<span style="font-size:11.5px;color:var(--color-text-muted);">' + formatCompactNum(m.followers) + " 粉</span>" +
@@ -7652,13 +7688,21 @@
       function addOrUpdateStagedAsset(rawAsset, displayName, clientPreviewUrl) {
         if (!rawAsset || typeof rawAsset !== "object") return;
         var kind = String(rawAsset.kind || "image").toLowerCase();
+        var assetId = String(rawAsset.id || ("local_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7)));
         var assetEntry = Object.assign({}, rawAsset, {
-          id: String(rawAsset.id || ("local_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7))),
+          id: assetId,
           kind: kind,
           _displayName: displayName || rawAsset.caption || (rawAsset.path ? rawAsset.path.split(/[/\\]/).pop() : ""),
           _clientPreviewUrl: clientPreviewUrl || ""
         });
-        state.stagedAssets = upsertById(state.stagedAssets, assetEntry, "id");
+        var existingIdx = state.stagedAssets.findIndex(function (x) { return Boolean(x && x.id === assetId); });
+        if (existingIdx >= 0) {
+          var updatedAssets = state.stagedAssets.slice();
+          updatedAssets[existingIdx] = Object.assign({}, updatedAssets[existingIdx], assetEntry);
+          state.stagedAssets = updatedAssets;
+        } else {
+          state.stagedAssets = state.stagedAssets.concat([assetEntry]);
+        }
 
         // Auto-switch creation kind cleanly when creator drops an image or video
         if (kind === "video" && state.contentKind !== "video") {
