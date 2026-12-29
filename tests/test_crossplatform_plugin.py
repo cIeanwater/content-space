@@ -959,6 +959,7 @@ def test_open_source_docs_mermaid_links_and_ci_yaml_structure() -> None:
     ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
     ci_raw = ci_path.read_text(encoding="utf-8")
     assert "\t" not in ci_raw, "ci.yml must use spaces, never tabs"
+    assert "fail-fast: false" in ci_raw, "CI matrix must set fail-fast: false"
     for runner_os in ("ubuntu-latest", "macos-latest", "windows-latest"):
         assert runner_os in ci_raw, f"CI matrix missing {runner_os}"
     for py_ver in ('"3.11"', '"3.12"', '"3.13"'):
