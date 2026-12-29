@@ -1063,3 +1063,92 @@ async def test_art_directed_covers_distinctness_safe_zone_and_multi_image_video_
     assert vid_res.video_asset is not None
     assert vid_res.video_asset.metadata.get("distributed_image_count") == 3
     assert vid_res.video_asset.metadata.get("safe_zone_bottom_px", 0) >= 100
+
+
+@pytest.mark.asyncio
+async def test_round2_suppress_filename_captions_wechat_dedupe_subtitle_dedupe_and_synced_chapters(
+    tmp_path: Path,
+) -> None:
+    from content_space.pipeline.video_pipeline import dedupe_slide_narration_subtitle
+    from content_space.pipeline.visual_renderer import (
+        is_raw_filename_caption,
+        normalize_editorial_caption,
+        normalize_editorial_hook,
+    )
+
+    # 1. Raw filename captions are suppressed while genuine human captions survive
+    for raw_fn in (
+        "sample_upload_2.png",
+        "IMG_4829.JPG",
+        "screenshot-2026.webp",
+        "clip_01.mp4",
+        "IMG_4829",
+        "https://example.com/a.png",
+    ):
+        assert is_raw_filename_caption(raw_fn) is True
+        assert normalize_editorial_caption(raw_fn) == ""
+
+    assert normalize_editorial_caption("实拍桌面工作流白板？；") == "实拍桌面工作流白板？"
+
+    renderer = VisualCardRenderer()
+    c_blank = Image.new("RGB", (500, 300), (40, 60, 90))
+    c_fname = c_blank.copy()
+    c_human = c_blank.copy()
+    box = (20, 20, 480, 280)
+    renderer.draw_image_caption_pill(c_fname, box, "sample_upload_2.png")
+    renderer.draw_image_caption_pill(c_human, box, "实拍桌面工作流白板")
+    assert ImageChops.difference(c_blank, c_fname).getbbox() is None
+    assert ImageChops.difference(c_blank, c_human).getbbox() is not None
+
+    # 2. Hook ending normalization & WeChat HTML duplicate H1/H2 suppression
+    assert normalize_editorial_hook("...把今天想聊的核心观点先记下来；") == "把今天想聊的核心观点先记下来。"
+    assert normalize_editorial_hook("Focus on high-leverage thinking,") == "Focus on high-leverage thinking."
+
+    dup_ir = CanonicalContentIR(
+        title="极简创作者的无感分发工作流",
+        core_thesis="...把机械排版交给系统，把注意力留给思考；",
+        raw_text="## 极简创作者的无感分发工作流\n\n第一段开篇正文。\n\n## 核心拆解细节\n\n第二段正文。",
+        sections=[
+            CanonicalContentIR.model_fields["sections"].annotation.__args__[0](
+                heading="极简创作者的无感分发工作流",
+                body_markdown="第一段开篇正文。",
+            ),
+            CanonicalContentIR.model_fields["sections"].annotation.__args__[0](
+                heading="核心拆解细节",
+                body_markdown="第二段正文。",
+            ),
+        ],
+    )
+    wx_html = renderer.compile_wechat_html(dup_ir)
+    assert "<span>极简创作者的无感分发工作流</span></h2>" not in wx_html
+    assert "<span>核心拆解细节</span></h2>" in wx_html
+    assert "第一段开篇正文。" in wx_html
+    assert "...把机械排版" not in wx_html
+    assert "思考；" not in wx_html
+
+    # 3. Non-repetitive burned-in video subtitles & proportionally scaled MP4 chapters
+    deduped = dedupe_slide_narration_subtitle(
+        "首先，我们来看「把注意力留给思考」。把注意力留给思考：真正好的工具从不喧宾夺主。",
+        "把注意力留给思考",
+    )
+    assert "把注意力留给思考" not in deduped or deduped.count("把注意力留给思考") <= 1
+    assert "真正好的工具从不喧宾夺主" in deduped
+
+    composer = TieredVideoComposer(renderer=renderer)
+    ir_vid = ContentIRParser().parse(title="短时长章节比例对齐测试", raw_text=SAMPLE_ARTICLE_MD)
+    vid_res = await composer.compose_video(
+        ir=ir_vid,
+        platform=PlatformId.BILIBILI,
+        output_dir=tmp_path / "synced_vid",
+        tier=VideoTier.L1_MOTION_SLIDES,
+    )
+    assert vid_res.video_asset is not None
+    dur_s = float(vid_res.video_asset.duration_seconds or 15.0)
+    chapter_secs: list[int] = []
+    for line in vid_res.chapters_text.splitlines():
+        m = re.match(r"^\s*(\d{2}):(\d{2})\s+", line)
+        assert m is not None
+        chapter_secs.append(int(m.group(1)) * 60 + int(m.group(2)))
+    assert chapter_secs[0] == 0
+    assert chapter_secs == sorted(set(chapter_secs))
+    assert chapter_secs[-1] < dur_s

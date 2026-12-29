@@ -2778,6 +2778,37 @@ def test_v03_title_suggestions_refine_artifact_export_zip_xhigh_ping_and_portal(
             )
             assert r_web_refine.status_code == 200
             assert r_web_refine.json()["artifact"]["validation_passed"] is True
+
+        # 7) Round-2 Editorial Polish Verification:
+        #    xiaoyuzhou / bilibili / youtube show_notes timestamps strictly < actual audio/video duration_seconds!
+        arts_l1 = {a["platform"]: a for a in l1_adapted["artifacts"]}
+        for media_plat, media_kind in (
+            ("xiaoyuzhou", "audio"),
+            ("bilibili", "video"),
+            ("youtube", "video"),
+        ):
+            mart = arts_l1[media_plat]
+            assert mart["validation_passed"] is True, mart["validation_warnings"]
+            m_asset = next(a for a in mart["assets"] if a["kind"] == media_kind)
+            actual_dur = float(m_asset["duration_seconds"])
+            ts_matches = [
+                int(mm) * 60 + int(ss)
+                for mm, ss in (
+                    t.split(":")
+                    for t in __import__("re").findall(r"(?m)^\s*(?:[-*•]\s*)?(\d{2}:\d{2})(?=\s)", mart["show_notes"])
+                )
+            ]
+            assert len(ts_matches) >= 2
+            assert ts_matches[0] == 0
+            assert ts_matches == sorted(set(ts_matches))
+            assert ts_matches[-1] < actual_dur, (
+                f"{media_plat} show_notes max timestamp {ts_matches[-1]}s exceeds actual {actual_dur}s!"
+            )
+
+        for art_item in l1_adapted["artifacts"]:
+            hook = art_item["subtitle_or_hook"]
+            assert not hook.endswith(("；", ";", "，", ","))
+            assert not hook.startswith("...")
     finally:
         svc.close()
 
