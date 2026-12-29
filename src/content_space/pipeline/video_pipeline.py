@@ -39,7 +39,10 @@ from content_space.pipeline.audio_pipeline import (
 from content_space.pipeline.ir_parser import strip_markdown_to_plain
 from content_space.pipeline.visual_renderer import (
     ASSET_PREVIEW_MAX_BYTES,
+    VIDEO_PLAYER_MIN_SAFE_PX,
+    VIDEO_PLAYER_SAFE_ZONE_RATIO,
     VisualCardRenderer,
+    clean_cjk_punctuation,
     encode_preview_data_url,
     measure_text_width,
     wrap_mixed_text,
@@ -211,12 +214,29 @@ class TieredVideoComposer:
             )
 
         slides_dir = out_path / f"{platform.value}_slides"
-        cover_user_img, section_user_imgs = self.renderer.resolve_user_images(ir)
-        source_image_used = bool(cover_user_img is not None or section_user_imgs)
+        valid_user_imgs = self.renderer.resolve_valid_user_images(ir)
+        source_image_used = bool(valid_user_imgs)
+
+        # Ensure enough slide scenes to showcase all uploaded images when user supplies more images than sections
+        slide_ir = ir
+        if len(valid_user_imgs) > len(sections_for_narration):
+            expanded_sections = list(sections_for_narration)
+            for extra_idx in range(len(sections_for_narration), len(valid_user_imgs)):
+                extra_asset = valid_user_imgs[extra_idx]
+                base_sec = sections_for_narration[extra_idx % len(sections_for_narration)]
+                extra_heading = clean_cjk_punctuation(
+                    extra_asset.caption or f"{base_sec.heading} · 视觉延展 {extra_idx + 1}",
+                    strip_trailing_weak=True,
+                )
+                expanded_sections.append(
+                    base_sec.model_copy(update={"heading": extra_heading or base_sec.heading})
+                )
+            slide_ir = ir.model_copy(update={"sections": expanded_sections})
+            sections_for_narration = expanded_sections
 
         slide_paths = await asyncio.to_thread(
             self.render_slide_frames,
-            ir=ir,
+            ir=slide_ir,
             platform=platform,
             slides_dir=slides_dir,
             width=width,
@@ -258,6 +278,11 @@ class TieredVideoComposer:
             "slide_count": len(slide_paths),
             "aspect_ratio": "9:16" if short_vertical else "16:9",
             "source_image_used": source_image_used,
+            "distributed_image_count": len(valid_user_imgs),
+            "safe_zone_bottom_px": max(
+                VIDEO_PLAYER_MIN_SAFE_PX,
+                int(round(height * VIDEO_PLAYER_SAFE_ZONE_RATIO)),
+            ),
             "preview_data_url": poster_data_url,
         }
         if l2_fallback_note:
@@ -360,7 +385,7 @@ class TieredVideoComposer:
         width: int = 1280,
         height: int = 720,
     ) -> list[Path]:
-        """Render cinematic 16:9 or 9:16 slide PNG frames with optional user photo panels & burned subtitles."""
+        """Render cinematic 16:9 or 9:16 slide PNG frames respecting the 14% bottom player safe zone."""
         slides_dir.mkdir(parents=True, exist_ok=True)
         accent = "#FB7299" if platform == PlatformId.BILIBILI else "#FF3B30"
         accent_rgb = (251, 114, 153) if platform == PlatformId.BILIBILI else (255, 59, 48)
@@ -369,7 +394,21 @@ class TieredVideoComposer:
         ]
         total = len(sections)
         is_portrait = height > width
+
+        # Distribute multiple user-uploaded images cleanly across consecutive video slides
+        valid_user_images = self.renderer.resolve_valid_user_images(ir)
         cover_user_asset, section_user_images = self.renderer.resolve_user_images(ir)
+        explicit_sec_map: dict[int, MediaAsset] = {}
+        for asset in valid_user_images:
+            sec_idx = asset.metadata.get("section_index")
+            if isinstance(sec_idx, int) and sec_idx >= 0 and sec_idx not in explicit_sec_map:
+                explicit_sec_map[sec_idx] = asset
+
+        # Strict 14.5% (>=104px on 720p, >=186px on 1280p) bottom safe zone for HTML5 <video controls> scrubber
+        safe_bottom_px = max(VIDEO_PLAYER_MIN_SAFE_PX, int(round(height * VIDEO_PLAYER_SAFE_ZONE_RATIO)))
+        safe_y_max = height - safe_bottom_px
+
+        clean_doc_title = clean_cjk_punctuation(ir.title, strip_trailing_weak=True)
         slide_paths: list[Path] = []
 
         for idx, sec in enumerate(sections, start=1):
@@ -382,47 +421,58 @@ class TieredVideoComposer:
                 fill=(*accent_rgb, 34),
             )
             odraw.ellipse(
-                (-int(width * 0.18), int(height * 0.55), int(width * 0.35), int(height * 1.15)),
+                (-int(width * 0.18), int(height * 0.42), int(width * 0.35), int(height * 0.92)),
                 fill=(56, 189, 248, 24),
             )
 
             pad_x = 56 if is_portrait else 80
-            top_y = 54 if is_portrait else 46
+            top_y = 46 if is_portrait else 36
 
-            sub_bar_h = 186 if is_portrait else 130
-            sub_bar_bottom = height - (42 if is_portrait else 32)
+            sub_bar_h = 148 if is_portrait else 104
+            sub_bar_bottom = safe_y_max - 6
             sub_bar_top = sub_bar_bottom - sub_bar_h
             odraw.rounded_rectangle(
                 (pad_x - 16, sub_bar_top, width - pad_x + 16, sub_bar_bottom),
                 radius=18,
-                fill=(7, 10, 17, 216),
-                outline=(255, 255, 255, 36),
+                fill=(7, 10, 17, 222),
+                outline=(255, 255, 255, 38),
                 width=2,
             )
 
             composed = Image.alpha_composite(base, overlay).convert("RGB")
             draw = ImageDraw.Draw(composed)
 
-            # Header bar: Scene badge + document title
-            font_meta = self.renderer.get_font(22 if is_portrait else 21, bold=True)
-            scene_badge = f"SCENE {idx:02d} / {total:02d}"
-            sb_w = int(measure_text_width(draw, scene_badge, font_meta)) + 36
-            draw.rounded_rectangle((pad_x, top_y, pad_x + sb_w, top_y + 40), radius=10, fill=accent)
-            draw.text((pad_x + 18, top_y + 7), scene_badge, fill="#FFFFFF", font=font_meta)
+            # Top edge progress rail (keeps bottom 14% completely clear for <video controls>!)
+            draw.rectangle((0, 0, width, 8), fill="#1E293B")
+            prog_w = int(width * (idx / float(total)))
+            draw.rectangle((0, 0, max(18, prog_w), 8), fill=accent)
 
-            font_doc = self.renderer.get_font(20, bold=False)
-            doc_short = ir.title if len(ir.title) <= 28 else ir.title[:27] + "…"
+            # Header bar: Scene badge + document title
+            font_meta = self.renderer.get_font(22 if is_portrait else 20, bold=True)
+            scene_badge = f"SCENE {idx:02d} / {total:02d}"
+            sb_w = int(measure_text_width(draw, scene_badge, font_meta)) + 34
+            draw.rounded_rectangle((pad_x, top_y, pad_x + sb_w, top_y + 38), radius=10, fill=accent)
+            draw.text((pad_x + 17, top_y + 6), scene_badge, fill="#FFFFFF", font=font_meta)
+
+            font_doc = self.renderer.get_font(19, bold=False)
+            doc_short = clean_doc_title if len(clean_doc_title) <= 28 else clean_doc_title[:27] + "…"
             dw = measure_text_width(draw, doc_short, font_doc)
             if not is_portrait:
-                draw.text((width - pad_x - dw, top_y + 9), doc_short, fill="#94A3B8", font=font_doc)
+                draw.text((width - pad_x - dw, top_y + 8), doc_short, fill="#94A3B8", font=font_doc)
 
-            sec_asset = section_user_images.get(idx - 1) or (cover_user_asset if idx == 1 else None)
+            if len(valid_user_images) >= 2:
+                sec_asset = explicit_sec_map.get(idx - 1) or valid_user_images[(idx - 1) % len(valid_user_images)]
+            else:
+                sec_asset = section_user_images.get(idx - 1) or (cover_user_asset if idx == 1 else None)
+
             content_max_w = width - pad_x * 2
 
-            # Landscape 16:9 optional right-hand framed visual panel
+            # Landscape 16:9 optional right-hand framed visual panel (strictly above sub_bar_top)
             landscape_photo: Image.Image | None = None
             if not is_portrait and sec_asset is not None:
-                pw_box, ph_box = 424, 386
+                py_box = top_y + 56
+                pw_box = 412
+                ph_box = max(240, min(376, sub_bar_top - py_box - 18))
                 landscape_photo = self.renderer.load_and_frame_user_image(
                     sec_asset,
                     target_size=(pw_box, ph_box),
@@ -431,7 +481,6 @@ class TieredVideoComposer:
                 )
                 if landscape_photo is not None:
                     px_box = width - pad_x - pw_box
-                    py_box = top_y + 70
                     composed.paste(landscape_photo, (px_box, py_box), landscape_photo)
                     draw.rounded_rectangle(
                         (px_box, py_box, px_box + pw_box, py_box + ph_box),
@@ -443,26 +492,32 @@ class TieredVideoComposer:
                         self.renderer.draw_image_caption_pill(
                             composed,
                             (px_box, py_box, px_box + pw_box, py_box + ph_box),
-                            sec_asset.caption,
+                            clean_cjk_punctuation(sec_asset.caption),
                         )
                         draw = ImageDraw.Draw(composed)
                     content_max_w = width - pad_x * 2 - pw_box - 36
 
             # Section Heading
-            heading_size = 40 if (is_portrait and sec_asset is not None) else (44 if is_portrait else (42 if landscape_photo else 46))
+            clean_sec_heading = clean_cjk_punctuation(sec.heading, strip_trailing_weak=True) or clean_doc_title
+            heading_size = (
+                38
+                if (is_portrait and sec_asset is not None)
+                else (42 if is_portrait else (38 if landscape_photo else 42))
+            )
             font_heading = self.renderer.get_font(heading_size, bold=True)
-            h_lines = wrap_mixed_text(draw, sec.heading, font_heading, max_width=content_max_w, max_lines=2)
-            cursor_y = top_y + 66
+            h_lines = wrap_mixed_text(draw, clean_sec_heading, font_heading, max_width=content_max_w, max_lines=2)
+            cursor_y = top_y + 56
             for hline in h_lines:
                 draw.text((pad_x, cursor_y), hline, fill="#F8FAFC", font=font_heading)
-                cursor_y += int(heading_size * 1.28)
+                cursor_y += int(heading_size * 1.26)
 
-            draw.rectangle((pad_x, cursor_y + 4, pad_x + 88, cursor_y + 10), fill=accent)
-            cursor_y += 28
+            draw.rectangle((pad_x, cursor_y + 4, pad_x + 84, cursor_y + 9), fill=accent)
+            cursor_y += 22
 
             # Portrait 9:16 optional upper-middle framed visual panel
             if is_portrait and sec_asset is not None:
-                pw_p, ph_p = width - pad_x * 2, 320
+                pw_p = width - pad_x * 2
+                ph_p = max(200, min(286, sub_bar_top - cursor_y - 180))
                 portrait_photo = self.renderer.load_and_frame_user_image(
                     sec_asset,
                     target_size=(pw_p, ph_p),
@@ -481,32 +536,34 @@ class TieredVideoComposer:
                         self.renderer.draw_image_caption_pill(
                             composed,
                             (pad_x, cursor_y, pad_x + pw_p, cursor_y + ph_p),
-                            sec_asset.caption,
+                            clean_cjk_punctuation(sec_asset.caption),
                         )
                         draw = ImageDraw.Draw(composed)
-                    cursor_y += ph_p + 24
+                    cursor_y += ph_p + 20
 
             # Key Bullets
-            bullet_font_size = 25 if (sec_asset is not None) else (27 if is_portrait else 28)
+            bullet_font_size = 24 if (sec_asset is not None) else (26 if is_portrait else 26)
             font_bullet = self.renderer.get_font(bullet_font_size, bold=False)
-            font_bnum = self.renderer.get_font(22, bold=True)
-            points = sec.key_points[: (4 if is_portrait else 3)] or [ir.core_thesis or sec.heading]
+            font_bnum = self.renderer.get_font(20, bold=True)
+            points = sec.key_points[: (4 if is_portrait else 3)] or [ir.core_thesis or clean_sec_heading]
 
             for b_idx, pt in enumerate(points, start=1):
-                clean_pt = strip_markdown_to_plain(pt)
+                clean_pt = clean_cjk_punctuation(strip_markdown_to_plain(pt))
+                if not clean_pt:
+                    continue
                 pt_lines = wrap_mixed_text(
                     draw,
                     clean_pt,
                     font_bullet,
-                    max_width=content_max_w - 72,
+                    max_width=content_max_w - 68,
                     max_lines=2,
                 )
-                row_h = max(54, len(pt_lines) * int(bullet_font_size * 1.36) + 16)
-                if cursor_y + row_h > sub_bar_top - 16:
+                row_h = max(48, len(pt_lines) * int(bullet_font_size * 1.34) + 12)
+                if cursor_y + row_h > sub_bar_top - 12:
                     break
 
                 draw.rounded_rectangle(
-                    (pad_x, cursor_y + 4, pad_x + 44, cursor_y + 44),
+                    (pad_x, cursor_y + 3, pad_x + 40, cursor_y + 41),
                     radius=10,
                     fill="#1E2638",
                     outline=accent,
@@ -514,18 +571,20 @@ class TieredVideoComposer:
                 )
                 b_txt = f"{b_idx}"
                 bw = measure_text_width(draw, b_txt, font_bnum)
-                draw.text((pad_x + (44 - bw) / 2, cursor_y + 10), b_txt, fill=accent, font=font_bnum)
+                draw.text((pad_x + (40 - bw) / 2, cursor_y + 9), b_txt, fill=accent, font=font_bnum)
 
-                by = cursor_y + 4
+                by = cursor_y + 3
                 for pline in pt_lines:
-                    draw.text((pad_x + 62, by), pline, fill="#E2E8F0", font=font_bullet)
-                    by += int(bullet_font_size * 1.35)
+                    draw.text((pad_x + 56, by), pline, fill="#E2E8F0", font=font_bullet)
+                    by += int(bullet_font_size * 1.32)
 
-                cursor_y += row_h + 12
+                cursor_y += row_h + 8
 
-            # Burned-in Subtitle Text inside bottom semi-transparent subtitle bar
-            narration = strip_markdown_to_plain(sec.narration_text or sec.body_markdown or sec.heading)
-            font_sub = self.renderer.get_font(24 if is_portrait else 25, bold=False)
+            # Burned-in Subtitle Text inside elevated subtitle bar (strictly above bottom 14% safe zone)
+            narration = clean_cjk_punctuation(
+                strip_markdown_to_plain(sec.narration_text or sec.body_markdown or clean_sec_heading)
+            )
+            font_sub = self.renderer.get_font(23 if is_portrait else 23, bold=False)
             sub_lines = wrap_mixed_text(
                 draw,
                 narration,
@@ -533,18 +592,14 @@ class TieredVideoComposer:
                 max_width=width - pad_x * 2,
                 max_lines=3 if is_portrait else 2,
             )
-            sy = sub_bar_top + 20
+            sy = sub_bar_top + 16
             for sline in sub_lines:
+                if sy + 26 > sub_bar_bottom - 10:
+                    break
                 sw = measure_text_width(draw, sline, font_sub)
                 sx = (width - sw) / 2.0
                 draw.text((sx, sy), sline, fill="#FDE68A", font=font_sub)
-                sy += 36
-
-            # Bottom Progress Bar
-            bar_y = height - 14
-            draw.rectangle((0, bar_y, width, height), fill="#1E293B")
-            prog_w = int(width * (idx / float(total)))
-            draw.rectangle((0, bar_y, max(16, prog_w), height), fill=accent)
+                sy += 34
 
             frame_path = slides_dir / f"slide_{idx:02d}.png"
             composed.save(frame_path, format="PNG")
@@ -659,11 +714,16 @@ class TieredVideoComposer:
         platform: PlatformId,
         output_dir: Path,
     ) -> MediaAsset:
-        """Render a 9:16 (720x1280) vertical cover PNG for YouTube Shorts / Bilibili vertical video."""
+        """Render a 9:16 (720x1280) vertical cover PNG respecting the 14% bottom player safe zone."""
         w, h = 720, 1280
+        safe_bottom_px = max(VIDEO_PLAYER_MIN_SAFE_PX, int(round(h * VIDEO_PLAYER_SAFE_ZONE_RATIO)))
+        safe_y_max = h - safe_bottom_px
         accent = "#FF3B30" if platform == PlatformId.YOUTUBE else "#FB7299"
         img = Image.new("RGB", (w, h), "#10131C")
         draw = ImageDraw.Draw(img)
+
+        clean_title = clean_cjk_punctuation(ir.title, strip_trailing_weak=True) or "短视频精选"
+        clean_thesis = clean_cjk_punctuation(ir.core_thesis or clean_title)
 
         draw.ellipse((360, -120, 860, 380), fill="#231924")
         draw.rectangle((0, 0, w, 12), fill=accent)
@@ -671,51 +731,54 @@ class TieredVideoComposer:
         font_badge = self.renderer.get_font(26, bold=True)
         label = "BILIBILI · 竖屏短视频" if platform == PlatformId.BILIBILI else f"{platform.value.upper()} SHORTS"
         bw = int(measure_text_width(draw, label, font_badge)) + 44
-        draw.rounded_rectangle((56, 110, 56 + bw, 164), radius=27, fill=accent)
-        draw.text((78, 121), label, fill="#FFFFFF", font=font_badge)
+        draw.rounded_rectangle((56, 96, 56 + bw, 150), radius=27, fill=accent)
+        draw.text((78, 107), label, fill="#FFFFFF", font=font_badge)
 
         cover_user_asset, _ = self.renderer.resolve_user_images(ir)
+        photo_h = 400
         hero_photo = self.renderer.load_and_frame_user_image(
             cover_user_asset,
-            target_size=(w - 112, 460),
+            target_size=(w - 112, photo_h),
             radius=24,
             matte_hex="#1E2638",
         )
         used_photo = hero_photo is not None
 
-        title_size = 48 if used_photo else 54
+        title_size = 46 if used_photo else 54
         font_title = self.renderer.get_font(title_size, bold=True)
         t_lines = wrap_mixed_text(
             draw,
-            ir.title,
+            clean_title,
             font_title,
             max_width=w - 112,
             max_lines=4 if used_photo else 5,
         )
-        cy = 216
+        cy = 196
         for tl in t_lines:
             draw.text((56, cy), tl, fill="#F8FAFC", font=font_title)
-            cy += int(title_size * 1.32)
+            cy += int(title_size * 1.30)
 
-        font_sub = self.renderer.get_font(27 if used_photo else 30, bold=False)
+        font_sub = self.renderer.get_font(26 if used_photo else 30, bold=False)
         sub_lines = wrap_mixed_text(
             draw,
-            ir.core_thesis or ir.title,
+            clean_thesis,
             font_sub,
             max_width=w - 112,
             max_lines=2 if used_photo else 4,
         )
-        cy += 24
+        cy += 20
         for sl in sub_lines:
+            if cy + 36 > safe_y_max - (photo_h + 36 if used_photo else 16):
+                break
             draw.text((56, cy), sl, fill="#94A3B8", font=font_sub)
-            cy += 40
+            cy += 38
 
         if used_photo and hero_photo is not None:
-            photo_top = max(cy + 28, 690)
-            photo_top = min(photo_top, h - 520)
+            photo_top = max(cy + 24, 620)
+            photo_top = min(photo_top, safe_y_max - photo_h - 12)
             img.paste(hero_photo, (56, photo_top), hero_photo)
             draw.rounded_rectangle(
-                (56, photo_top, w - 56, photo_top + 460),
+                (56, photo_top, w - 56, photo_top + photo_h),
                 radius=24,
                 outline=accent,
                 width=3,
@@ -723,8 +786,8 @@ class TieredVideoComposer:
             if cover_user_asset and cover_user_asset.caption:
                 self.renderer.draw_image_caption_pill(
                     img,
-                    (56, photo_top, w - 56, photo_top + 460),
-                    cover_user_asset.caption,
+                    (56, photo_top, w - 56, photo_top + photo_h),
+                    clean_cjk_punctuation(cover_user_asset.caption),
                 )
 
         cover_file = output_dir / f"{platform.value}_shorts_cover.png"
@@ -735,11 +798,12 @@ class TieredVideoComposer:
             mime_type="image/png",
             width=w,
             height=h,
-            caption=f"{platform.value} 9:16 Shorts Cover | {ir.title}",
+            caption=f"{platform.value} 9:16 Shorts Cover | {clean_title}",
             metadata={
                 "platform": platform.value,
                 "aspect_ratio": "9:16",
                 "source_image_used": used_photo,
+                "safe_zone_bottom_px": safe_bottom_px,
                 "preview_data_url": encode_preview_data_url(img, max_bytes=ASSET_PREVIEW_MAX_BYTES),
             },
         )

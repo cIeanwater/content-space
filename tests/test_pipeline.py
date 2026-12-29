@@ -936,3 +936,130 @@ def test_mono_font_candidates_prioritize_cjk_and_verify_truetype_loadability(
 
     monkeypatch.setattr(vr.ImageFont, "truetype", _fake_truetype)
     assert vr.resolve_cjk_font_path(mono=True) == c1
+
+
+def test_clean_cjk_punctuation_eliminates_double_punctuation_and_preserves_code_urls() -> None:
+    from content_space.pipeline.visual_renderer import clean_cjk_punctuation
+
+    raw = "为什么大家都卡在多平台改稿？；真是太耗时了！；其实核心就一句话。，你试过吗？。第一点，。第二点；？"
+    cleaned = clean_cjk_punctuation(raw)
+    assert "？；" not in cleaned
+    assert "！；" not in cleaned
+    assert "。，" not in cleaned
+    assert "？。" not in cleaned
+    assert "，。" not in cleaned
+    assert "；？" not in cleaned
+    assert cleaned == "为什么大家都卡在多平台改稿？真是太耗时了！其实核心就一句话。你试过吗？第一点。第二点？"
+
+    # Preserve ellipsis, inline code, fenced code, and URLs
+    with_protected = "思考未完……请看 `x?; y!,` 以及 https://example.com/path?a=1;b=2"
+    assert clean_cjk_punctuation(with_protected) == with_protected
+
+    assert clean_cjk_punctuation("极简工作流拆解？；，", strip_trailing_weak=True) == "极简工作流拆解？"
+    assert clean_cjk_punctuation("核心架构指南：；", strip_trailing_weak=True) == "核心架构指南"
+
+
+@pytest.mark.asyncio
+async def test_art_directed_covers_distinctness_safe_zone_and_multi_image_video_slides(
+    tmp_path: Path,
+) -> None:
+    parser = ContentIRParser()
+
+    # Create 3 vivid distinct user photos (Red, Green, Blue) to verify multi-image slide distribution
+    colors = [(235, 45, 55), (35, 205, 85), (40, 110, 240)]
+    user_assets: list[MediaAsset] = []
+    for idx, rgb in enumerate(colors, start=1):
+        p = tmp_path / f"user_slide_{idx}.png"
+        im = Image.new("RGB", (800, 600), rgb)
+        im.save(p, format="PNG")
+        user_assets.append(
+            MediaAsset(
+                kind="image",
+                path=str(p),
+                mime_type="image/png",
+                width=800,
+                height=600,
+                caption=f"实拍画面 {idx}？；",
+            )
+        )
+
+    ir = parser.parse(
+        title="为什么跨模态工作流能释放创造力？；",
+        raw_text=(
+            "## 第一幕：打破重复排版瓶颈？।\n\n每天把精力留给核心思考。，\n\n"
+            "## 第二幕：多图自动铺排分镜！；\n\n连续分镜自动融合多张实拍素材。\n\n"
+            "## 第三幕：播放器底部安全区？。\n\n字幕与标签绝不被进度条遮挡。\n\n"
+            "## 第四幕：一键打包全端分发\n\n保持极简克制的创作体验。"
+        ).replace("？।", "？；"),
+        tags=["极简创作", "视频工程", "多端协同"],
+        source_assets=user_assets,
+    )
+
+    renderer = VisualCardRenderer()
+    covers_dir = tmp_path / "art_covers"
+    covers: dict[PlatformId, MediaAsset] = {
+        plat: renderer.render_platform_cover(ir, plat, covers_dir)
+        for plat in PlatformId
+    }
+
+    assert (covers[PlatformId.WECHAT_MP].width, covers[PlatformId.WECHAT_MP].height) == (1175, 500)
+    assert (covers[PlatformId.XIAOYUZHOU].width, covers[PlatformId.XIAOYUZHOU].height) == (1080, 1080)
+    assert (covers[PlatformId.XIAOHONGSHU].width, covers[PlatformId.XIAOHONGSHU].height) == (1080, 1440)
+
+    # All 16:9 covers (bilibili, youtube, zhihu, csdn, x) must have distinct art direction (not clones!)
+    landscape_plats = [
+        PlatformId.BILIBILI,
+        PlatformId.YOUTUBE,
+        PlatformId.ZHIHU,
+        PlatformId.CSDN,
+        PlatformId.X,
+    ]
+    for i, pa in enumerate(landscape_plats):
+        for pb in landscape_plats[i + 1 :]:
+            with Image.open(covers[pa].path).convert("RGB") as ima, Image.open(covers[pb].path).convert("RGB") as imb:
+                assert ima.size == (1280, 720) and imb.size == (1280, 720)
+                diff = ImageChops.difference(ima, imb)
+                assert diff.getbbox() is not None, f"{pa.value} and {pb.value} covers rendered identically!"
+
+    # Verify 14% bottom safe zone (bottom 100px: y in [620, 720)) on Bilibili & YouTube covers has ZERO bright text/tags
+    for vplat in (PlatformId.BILIBILI, PlatformId.YOUTUBE):
+        assert covers[vplat].metadata.get("safe_zone_bottom_px", 0) >= 100
+        with Image.open(covers[vplat].path).convert("RGB") as vim:
+            bottom_strip = vim.crop((0, 720 - 100, 1280, 720))
+            extrema = bottom_strip.getextrema()  # ((r_min, r_max), (g_min, g_max), (b_min, b_max))
+            peak_channel = max(ch_max for _ch_min, ch_max in extrema)
+            assert peak_channel < 85, (
+                f"{vplat.value} cover violated 100px bottom safe zone with bright pixels (max={peak_channel})"
+            )
+
+    # Verify video slide frames also obey the 14% bottom safe zone AND distribute all 3 user images across consecutive slides
+    composer = TieredVideoComposer(renderer=renderer)
+    slides_dir = tmp_path / "safe_slides"
+    slide_paths = composer.render_slide_frames(ir, PlatformId.BILIBILI, slides_dir, width=1280, height=720)
+    assert len(slide_paths) == 4
+
+    dominant_channels: list[int] = []
+    for sp in slide_paths:
+        with Image.open(sp).convert("RGB") as sim:
+            assert sim.size == (1280, 720)
+            bottom_strip = sim.crop((0, 720 - 100, 1280, 720))
+            peak_channel = max(ch_max for _ch_min, ch_max in bottom_strip.getextrema())
+            assert peak_channel < 85, f"Slide {sp.name} violated 100px bottom safe zone (max={peak_channel})"
+
+            # Sample center of right-hand framed photo box (x=980, y=240)
+            r_val, g_val, b_val = sim.getpixel((980, 240))
+            dominant_channels.append(max(range(3), key=lambda c: (r_val, g_val, b_val)[c]))
+
+    # Consecutive slides 1, 2, 3 showcase Red (0), Green (1), Blue (2), and slide 4 wraps cleanly to Red (0)
+    assert dominant_channels[:3] == [0, 1, 2], f"Expected R,G,B distribution across slides 1..3, got {dominant_channels}"
+    assert dominant_channels[3] == 0
+
+    vid_res = await composer.compose_video(
+        ir=ir,
+        platform=PlatformId.BILIBILI,
+        output_dir=tmp_path / "multi_img_mp4",
+        tier=VideoTier.L1_MOTION_SLIDES,
+    )
+    assert vid_res.video_asset is not None
+    assert vid_res.video_asset.metadata.get("distributed_image_count") == 3
+    assert vid_res.video_asset.metadata.get("safe_zone_bottom_px", 0) >= 100

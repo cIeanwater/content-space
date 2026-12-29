@@ -204,6 +204,18 @@ THINKING_LEVEL_UI_TO_SDK: dict[str, str] = {
     "minimal": "minimal",
     "medium": "medium",
     "high": "high",
+    "xhigh": "high",
+}
+
+_THINKING_LEVEL_ALIASES: dict[str, str] = {
+    "minimal": "low",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "x-high": "xhigh",
+    "x_high": "xhigh",
+    "extra_high": "xhigh",
 }
 
 
@@ -224,25 +236,22 @@ def resolve_antigravity_model(model: str | None, default: str = "gemini-4-hydrog
 
 
 def normalize_thinking_level(level: str | None, default: str = "medium") -> str:
-    """Normalize thinking intensity to canonical UI config level (`low`, `medium`, or `high`)."""
+    """Normalize thinking intensity to canonical UI config level (`low`, `medium`, `high`, or `xhigh`)."""
     if level is None or not str(level).strip():
         return default
     raw = str(level).strip().lower()
-    if raw == "minimal":
-        return "low"
-    if raw in ("low", "medium", "high"):
-        return raw
-    raise ValueError(f"Unsupported thinking_level {level!r}. Expected 'low', 'medium', or 'high'.")
+    mapped = _THINKING_LEVEL_ALIASES.get(raw)
+    if mapped is not None:
+        return mapped
+    raise ValueError(f"Unsupported thinking_level {level!r}. Expected 'low', 'medium', 'high', or 'xhigh'.")
 
 
 def map_thinking_level_for_sdk(level: str | None) -> str | None:
-    """Map UI thinking level to `google.genai` `generation_config.thinking_level` (`low` -> `minimal`)."""
+    """Map UI thinking level to `google.genai` `generation_config.thinking_level` (`low` -> `minimal`, `xhigh` -> `high`)."""
     if level is None or not str(level).strip():
         return None
-    raw = str(level).strip().lower()
-    if raw not in THINKING_LEVEL_UI_TO_SDK:
-        raise ValueError(f"Unsupported thinking_level {level!r}. Expected 'low', 'medium', or 'high'.")
-    return THINKING_LEVEL_UI_TO_SDK[raw]
+    canonical = normalize_thinking_level(level)
+    return THINKING_LEVEL_UI_TO_SDK[canonical]
 
 _RE_PROTECTED_SPANS = re.compile(r"(```[\s\S]*?```|`[^`\n]+`|https?://\S+)")
 _RE_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
@@ -793,16 +802,18 @@ class ModelRouter:
         if isinstance(exc, TypeError):
             return True
         code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-        if code == 400:
+        if code in (400, 422):
             return True
         msg = str(exc).lower()
         return any(
             cue in msg
             for cue in (
                 "400",
+                "422",
                 "invalid_argument",
                 "invalid argument",
                 "thinking_level",
+                "thinking",
                 "generation_config",
                 "unexpected keyword",
                 "unsupported",
