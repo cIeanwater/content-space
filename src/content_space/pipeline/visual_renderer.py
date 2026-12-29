@@ -32,6 +32,17 @@ VIDEO_PLAYER_SAFE_ZONE_RATIO: float = 0.145
 VIDEO_PLAYER_MIN_SAFE_PX: int = 104
 _DATA_JPEG_PREFIX: str = "data:image/jpeg;base64,"
 _PUNCT_PROTECTED_SPAN_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`|https?://\S+)")
+_RAW_FILENAME_EXT_RE = re.compile(
+    r"(?:^|[/\\])[^/\\\n]{1,120}\."
+    r"(?:png|jpe?g|webp|gif|bmp|svg|tiff?|heic|heif|avif|mp4|mov|webm|mkv|avi|m4v|wav|mp3|m4a|aac|ogg|opus|flac|pdf|md|txt|json|zip)"
+    r"[?？!！。，,;；\s]*$",
+    re.IGNORECASE,
+)
+_AUTO_CAMERA_STEM_RE = re.compile(
+    r"^(?:IMG|DSC|DCIM|PXL|VID|MOV|MVI|Screenshot|CleanShot|Screen[_-]?Shot|sample[_-]?upload|upload|image|photo|asset)"
+    r"[_-]?\d[0-9A-Za-z._-]*$",
+    re.IGNORECASE,
+)
 
 # Cross-platform CJK font search priority (Windows first, then macOS, then Linux)
 _BOLD_FONT_CANDIDATES: tuple[str, ...] = (
@@ -229,6 +240,79 @@ def clean_cjk_punctuation(text: str, *, strip_trailing_weak: bool = False) -> st
     if strip_trailing_weak:
         out = out.rstrip(" ，,；;、：:")
     return out
+
+
+def is_raw_filename_caption(caption: str | None) -> bool:
+    """Return True when ``caption`` is a raw filename, path, URL, or camera stem rather than editorial copy."""
+    raw = (caption or "").strip()
+    if not raw:
+        return True
+    if raw.lower().startswith(("http://", "https://", "file://", "data:")):
+        return True
+    if re.match(r"^[A-Za-z]:[/\\]", raw):
+        return True
+    if _RAW_FILENAME_EXT_RE.search(raw):
+        return True
+    if _AUTO_CAMERA_STEM_RE.match(raw):
+        return True
+    return False
+
+
+def normalize_editorial_caption(caption: str | None) -> str:
+    """Return a clean human editorial caption, or ``""`` if ``caption`` looks like a raw filename/path."""
+    raw = (caption or "").strip()
+    if not raw or is_raw_filename_caption(raw):
+        return ""
+    return clean_cjk_punctuation(raw, strip_trailing_weak=True).strip()
+
+
+def normalize_editorial_hook(text: str | None, max_len: int | None = None) -> str:
+    """Normalize core thesis / subtitle hooks to clean terminal punctuation without mid-word truncation."""
+    raw = clean_cjk_punctuation((text or "").strip())
+    if not raw:
+        return ""
+    # Strip ugly leading ellipsis fragments (e.g. "...把今天想")
+    s = re.sub(r"^(?:\.{2,}|…+)\s*", "", raw).strip()
+    s = re.sub(r"\.{3,}", "…", s)
+    if not s:
+        return ""
+
+    is_cjk = bool(re.search(r"[\u4e00-\u9fff]", s))
+
+    if max_len is not None and max_len > 4 and len(s) > max_len:
+        window = s[:max_len]
+        min_pos = max(4, int(max_len * 0.52))
+        best_terminal = -1
+        for sep in ("。", "！", "？", ". ", "! ", "? "):
+            pos = window.rfind(sep)
+            if pos >= min_pos:
+                best_terminal = max(best_terminal, pos + len(sep.rstrip()))
+        if best_terminal > 0:
+            s = window[:best_terminal].strip()
+        else:
+            best_clause = -1
+            for sep in ("；", "，", "、", "：", "; ", ", ", " "):
+                pos = window.rfind(sep)
+                if pos >= min_pos:
+                    best_clause = max(best_clause, pos)
+            if best_clause > 0:
+                s = window[:best_clause].rstrip(" ，,；;、：:—-") + "…"
+            else:
+                s = window[: max_len - 1].rstrip(" ，,；;、：:—-") + "…"
+
+    # Normalize trailing weak clause punctuation (; / ； / , / ， / 、) to clean terminal punctuation
+    if re.search(r"[；;，,、：:]+$", s):
+        s = re.sub(r"[；;，,、：:]+$", "。" if is_cjk else ".", s)
+    s = re.sub(r"\.{2,}$", "…", s)
+    return clean_cjk_punctuation(s)
+
+
+def _norm_heading_match_key(text: str) -> str:
+    """Normalize a heading/title for duplicate-title detection in WeChat HTML compilation."""
+    s = _strip_all_html_tags(text or "").strip().lower()
+    s = re.sub(r"^#+\s*", "", s)
+    s = re.sub(r"[\s\W_]+", "", s, flags=re.UNICODE)
+    return s
 
 
 def resolve_cjk_font_path(bold: bool = False, mono: bool = False) -> str | None:
@@ -610,8 +694,8 @@ class VisualCardRenderer:
         box: tuple[int, int, int, int],
         caption: str,
     ) -> None:
-        """Render a compact glassmorphism caption badge at the bottom-left of a framed photo."""
-        clean_cap = (caption or "").strip()
+        """Render a compact glassmorphism caption badge only for genuine editorial captions (never raw filenames)."""
+        clean_cap = normalize_editorial_caption(caption)
         if not clean_cap:
             return
         x0, _y0, x1, y1 = box
@@ -768,7 +852,7 @@ class VisualCardRenderer:
         draw = ImageDraw.Draw(img)
 
         clean_title = clean_cjk_punctuation(ir.title, strip_trailing_weak=True) or "精选知识图卡"
-        clean_thesis = clean_cjk_punctuation(ir.core_thesis or clean_title)
+        clean_thesis = normalize_editorial_hook(ir.core_thesis or clean_title)
 
         # Ambient magazine aura + tactile layered card sheet with soft shadow offset
         draw.ellipse((720, -140, 1220, 360), fill=palette["accent_soft"])
@@ -1220,7 +1304,7 @@ class VisualCardRenderer:
         w, h = _PLATFORM_DIMENSIONS.get(platform, (1280, 720))
         clean_title = clean_cjk_punctuation(ir.title, strip_trailing_weak=True) or "精选内容"
         raw_thesis = ir.core_thesis or " · ".join(s.heading for s in ir.sections[:3]) or clean_title
-        clean_thesis = clean_cjk_punctuation(raw_thesis)
+        clean_thesis = normalize_editorial_hook(raw_thesis)
         clean_tags = [
             t
             for t in (clean_cjk_punctuation(tag, strip_trailing_weak=True) for tag in ir.tags[:4])
@@ -2104,15 +2188,18 @@ class VisualCardRenderer:
         # Step 3: Render structured blocks into inline-CSS WeChat HTML
         html_blocks: list[str] = []
         clean_doc_title = _strip_all_html_tags(ir.title or "").strip()
+        norm_doc_title_key = _norm_heading_match_key(clean_doc_title)
+        norm_thesis_text = normalize_editorial_hook(ir.core_thesis) if ir.core_thesis else ""
 
-        if ir.core_thesis:
+        if norm_thesis_text:
             thesis_sanitized = self._sanitize_prose_and_stash_links(
-                ir.core_thesis,
+                norm_thesis_text,
                 nonce=nonce,
                 register_fn=register_footnote,
                 link_tokens=link_tokens,
                 inline_code_tokens=inline_code_tokens,
             ).strip()
+            thesis_sanitized = normalize_editorial_hook(thesis_sanitized) or thesis_sanitized
             if thesis_sanitized:
                 thesis_html = self._format_inline_markdown(thesis_sanitized, link_tokens, inline_code_tokens)
                 html_blocks.append(
@@ -2179,7 +2266,7 @@ class VisualCardRenderer:
                 h_text = h_match.group(2).strip()
                 if not h_text:
                     continue
-                if level == 1 and clean_doc_title and h_text.lower() == clean_doc_title.lower():
+                if level <= 2 and norm_doc_title_key and _norm_heading_match_key(h_text) == norm_doc_title_key:
                     continue
                 if level <= 2:
                     section_counter += 1
@@ -2210,7 +2297,9 @@ class VisualCardRenderer:
                 flush_para()
                 flush_list()
                 q_text = stripped.lstrip(">").strip()
-                if q_text and q_text != _strip_all_html_tags(ir.core_thesis or "").strip():
+                norm_q = _norm_heading_match_key(q_text)
+                norm_th = _norm_heading_match_key(norm_thesis_text)
+                if q_text and (not norm_th or norm_q != norm_th):
                     html_blocks.append(
                         '<blockquote style="margin: 16px 0 20px 0; padding: 12px 16px; '
                         "border-left: 3px solid #d95d39; background-color: #f8f5f0; "

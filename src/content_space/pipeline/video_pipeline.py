@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -45,8 +47,55 @@ from content_space.pipeline.visual_renderer import (
     clean_cjk_punctuation,
     encode_preview_data_url,
     measure_text_width,
+    normalize_editorial_caption,
+    normalize_editorial_hook,
     wrap_mixed_text,
 )
+
+
+def dedupe_slide_narration_subtitle(narration: str, section_heading: str = "") -> str:
+    """Eliminate back-to-back section heading repetition in burned-in video slide subtitles."""
+    s = clean_cjk_punctuation(strip_markdown_to_plain(narration or "")).strip()
+    if not s:
+        return ""
+
+    # 1. Collapse any back-to-back quoted heading + bare heading repeat: 「X」。X：... -> 「X」：...
+    s = re.sub(
+        r"([「『“\"【]([^」』”\"】]{2,42})[」』”\"】])[。！？!?，,；;\s]+\2\s*[:：，,—\-]?\s*",
+        r"\1：",
+        s,
+    )
+
+    clean_h = clean_cjk_punctuation(
+        strip_markdown_to_plain(section_heading or ""),
+        strip_trailing_weak=True,
+    ).strip()
+    if clean_h and len(clean_h) >= 2:
+        esc_h = re.escape(clean_h)
+        # Collapse back-to-back repeats of section_heading even without quotes
+        s = re.sub(
+            rf"([「『“\"【]?{esc_h}[」』”\"】]?)[。！？!?，,；;\s]+[「『“\"【]?{esc_h}[」』”\"】]?\s*[:：，,—\-]?\s*",
+            r"\1：",
+            s,
+        )
+        # On a slide where section_heading is already prominently rendered above, strip redundant
+        # boilerplate intro ("首先，我们来看「X」：...") if followed by a substantive spoken clause.
+        intro_pat = re.compile(
+            rf"^(?:首先|接下来|下面|然后|最后|第一|第二|第三|此外|另外)[，,\s]*"
+            rf"(?:我们)?(?:先|一起)?(?:来)?(?:看看?|聊聊|聚焦|拆解|进入|探讨|总结|说说)"
+            rf"\s*[「『“\"【]?{esc_h}[」』”\"】]?\s*[。：:，,；;\s]+(.{{8,}})$"
+        )
+        m_intro = intro_pat.match(s)
+        if m_intro:
+            s = m_intro.group(1).strip()
+
+        # Also strip leading verbatim "Heading：" prefix when substantive subtitle body follows
+        lead_pat = re.compile(rf"^[「『“\"【]?{esc_h}[」』”\"】]?\s*[:：—\-]+\s*(.{{8,}})$")
+        m_lead = lead_pat.match(s)
+        if m_lead:
+            s = m_lead.group(1).strip()
+
+    return clean_cjk_punctuation(s)
 
 
 class VideoCompositionResult(BaseModel):
@@ -224,8 +273,9 @@ class TieredVideoComposer:
             for extra_idx in range(len(sections_for_narration), len(valid_user_imgs)):
                 extra_asset = valid_user_imgs[extra_idx]
                 base_sec = sections_for_narration[extra_idx % len(sections_for_narration)]
+                clean_extra_cap = normalize_editorial_caption(extra_asset.caption)
                 extra_heading = clean_cjk_punctuation(
-                    extra_asset.caption or f"{base_sec.heading} · 视觉延展 {extra_idx + 1}",
+                    clean_extra_cap or f"{base_sec.heading} · 视觉画面 {extra_idx + 1}",
                     strip_trailing_weak=True,
                 )
                 expanded_sections.append(
@@ -260,6 +310,15 @@ class TieredVideoComposer:
             total_audio_seconds=total_audio_sec,
             output_mp4=mp4_path,
         )
+
+        # Re-align chapter timestamps proportionally to actual encoded MP4 / voiceover duration
+        chapters_text, storyboard_md, storyboard_json = self.build_storyboard_and_chapters(
+            slide_ir,
+            platform,
+            target_total_seconds=total_audio_sec,
+        )
+        sb_md_file.write_text(storyboard_md, encoding="utf-8")
+        sb_json_file.write_text(json.dumps(storyboard_json, ensure_ascii=False, indent=2), encoding="utf-8")
 
         # Build compact JPEG base64 poster preview from rendered Slide 01 for MCP App live preview
         poster_data_url = cover_asset.metadata.get("preview_data_url", "")
@@ -319,6 +378,7 @@ class TieredVideoComposer:
         self,
         ir: CanonicalContentIR,
         platform: PlatformId,
+        target_total_seconds: float | None = None,
     ) -> tuple[str, str, dict[str, Any]]:
         """Generate ``00:00`` timestamped chapters plus detailed storyboard Markdown & JSON."""
         sections = list(ir.sections) or [
@@ -328,28 +388,54 @@ class TieredVideoComposer:
                 narration_text=ir.core_thesis or ir.title,
             )
         ]
+        raw_durations = [max(2.0, float(sec.estimated_seconds or 8.0)) for sec in sections]
+        raw_sum = sum(raw_durations) or float(len(sections))
+
+        if target_total_seconds is not None and target_total_seconds > 0:
+            actual_total = max(2.4, float(target_total_seconds))
+            scaled_durs = [actual_total * (d / raw_sum) for d in raw_durations]
+        else:
+            actual_total = raw_sum
+            scaled_durs = [max(4.0, d) for d in raw_durations]
+
+        # Compute strictly ascending integer chapter start timestamps bounded inside actual_total
+        count = len(sections)
+        start_secs: list[int] = [0]
+        cum = 0.0
+        max_last_sec = max(count - 1, int(math.floor(actual_total)) - 1)
+        for idx in range(1, count):
+            cum += scaled_durs[idx - 1]
+            cand = int(round(cum))
+            prev = start_secs[-1]
+            remaining_slots = count - 1 - idx
+            upper_for_slot = max(prev + 1, max_last_sec - remaining_slots)
+            start_secs.append(min(max(prev + 1, cand), upper_for_slot))
+
+        clean_thesis = normalize_editorial_hook(ir.core_thesis or ir.title)
         chapters: list[str] = []
         scenes_json: list[dict[str, Any]] = []
         md_lines = [
             f"# {ir.title} —— 视频分镜脚本 ({platform.value.upper()})",
             "",
-            f"> **核心主旨**：{ir.core_thesis or ir.title}",
+            f"> **核心主旨**：{clean_thesis}",
             "",
         ]
 
-        cumulative = 0.0
-        for idx, sec in enumerate(sections, start=1):
-            ts = format_mmss(0.0 if idx == 1 else cumulative)
-            chapters.append(f"{ts} {sec.heading}")
-            dur = max(4.0, float(sec.estimated_seconds or 8.0))
-            narration = strip_markdown_to_plain(sec.narration_text or sec.body_markdown or sec.heading)
+        for idx, (sec, ts_sec, dur) in enumerate(zip(sections, start_secs, scaled_durs), start=1):
+            ts = format_mmss(float(ts_sec))
+            clean_h = clean_cjk_punctuation(sec.heading, strip_trailing_weak=True) or ir.title
+            chapters.append(f"{ts} {clean_h}")
+            narration = dedupe_slide_narration_subtitle(
+                sec.narration_text or sec.body_markdown or clean_h,
+                clean_h,
+            ) or clean_h
 
             scenes_json.append(
                 {
                     "scene_index": idx,
                     "timestamp": ts,
                     "duration_seconds": round(dur, 1),
-                    "heading": sec.heading,
+                    "heading": clean_h,
                     "key_points": sec.key_points,
                     "narration_text": narration,
                     "visual_prompt": sec.visual_prompt,
@@ -357,21 +443,20 @@ class TieredVideoComposer:
             )
             md_lines.extend(
                 [
-                    f"## 场景 {idx:02d} [{ts}] {sec.heading}（约 {dur:.0f}s）",
+                    f"## 场景 {idx:02d} [{ts}] {clean_h}（约 {max(1.0, dur):.1f}s）",
                     f"- **画面提示词 (B-Roll Prompt)**：{sec.visual_prompt}",
                     f"- **核心字幕要点**：{' / '.join(sec.key_points[:3])}",
                     f"- **口播台词**：{narration}",
                     "",
                 ]
             )
-            cumulative += dur
 
         chapters_text = "\n".join(chapters)
         storyboard_payload = {
             "content_id": ir.id,
             "title": ir.title,
             "platform": platform.value,
-            "total_estimated_seconds": round(cumulative, 1),
+            "total_estimated_seconds": round(actual_total, 1),
             "chapters": chapters,
             "scenes": scenes_json,
         }
@@ -580,10 +665,11 @@ class TieredVideoComposer:
 
                 cursor_y += row_h + 8
 
-            # Burned-in Subtitle Text inside elevated subtitle bar (strictly above bottom 14% safe zone)
-            narration = clean_cjk_punctuation(
-                strip_markdown_to_plain(sec.narration_text or sec.body_markdown or clean_sec_heading)
-            )
+            # Burned-in Subtitle Text inside elevated subtitle bar (non-repetitive & above bottom 14% safe zone)
+            narration = dedupe_slide_narration_subtitle(
+                sec.narration_text or sec.body_markdown or clean_sec_heading,
+                clean_sec_heading,
+            ) or clean_sec_heading
             font_sub = self.renderer.get_font(23 if is_portrait else 23, bold=False)
             sub_lines = wrap_mixed_text(
                 draw,
@@ -723,7 +809,7 @@ class TieredVideoComposer:
         draw = ImageDraw.Draw(img)
 
         clean_title = clean_cjk_punctuation(ir.title, strip_trailing_weak=True) or "短视频精选"
-        clean_thesis = clean_cjk_punctuation(ir.core_thesis or clean_title)
+        clean_thesis = normalize_editorial_hook(ir.core_thesis or clean_title)
 
         draw.ellipse((360, -120, 860, 380), fill="#231924")
         draw.rectangle((0, 0, w, 12), fill=accent)

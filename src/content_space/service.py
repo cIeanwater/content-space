@@ -75,11 +75,14 @@ from content_space.engagement import (
     x_weighted_length,
 )
 from content_space.pipeline import ContentIRParser, CrossModalOrchestrator
+from content_space.pipeline.audio_pipeline import format_mmss
 from content_space.pipeline.orchestrator import sanitize_xiaohongshu_text, strip_raw_urls
+from content_space.pipeline.video_pipeline import dedupe_slide_narration_subtitle
 from content_space.pipeline.visual_renderer import (
     ASSET_PREVIEW_MAX_BYTES,
     clean_cjk_punctuation,
     encode_preview_data_url,
+    normalize_editorial_hook,
 )
 from content_space.platforms import (
     PLATFORM_STUDIO_URLS,
@@ -299,18 +302,100 @@ def _strip_x_tweet_prefix_and_markdown(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+_CHAPTER_LINE_TS_RE = re.compile(r"(?m)^(\s*(?:[-*•]\s*)?)(\d{1,2}:\d{2}(?::\d{2})?)(?=\s)")
+
+
+def _parse_ts_to_sec(raw_ts: str) -> int | None:
+    parts = [int(p) for p in raw_ts.split(":")]
+    if len(parts) == 2 and parts[1] < 60:
+        return parts[0] * 60 + parts[1]
+    if len(parts) == 3 and parts[1] < 60 and parts[2] < 60:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    return None
+
+
+def _rescale_chapter_block_to_duration(text: str, duration_seconds: float) -> str:
+    """Proportionally rescale ``00:00`` chapter lines in ``text`` so all timestamps fit ``duration_seconds``."""
+    if not text or duration_seconds <= 0 or not math.isfinite(duration_seconds):
+        return text
+    matches = list(_CHAPTER_LINE_TS_RE.finditer(text))
+    if len(matches) < 2:
+        return text
+
+    parsed_secs: list[int] = []
+    for m in matches:
+        sec = _parse_ts_to_sec(m.group(2))
+        if sec is None:
+            return text
+        parsed_secs.append(sec)
+
+    orig_max = parsed_secs[-1]
+    max_allowed = max(len(matches) - 1, int(math.floor(duration_seconds)) - 1)
+    if orig_max <= max_allowed or orig_max <= 0:
+        return text
+
+    target_last = max(len(matches) - 1, min(max_allowed, int(round(duration_seconds * 0.84))))
+    scaled: list[int] = [0]
+    count = len(matches)
+    for idx in range(1, count):
+        ratio = parsed_secs[idx] / float(orig_max)
+        cand = int(round(ratio * target_last))
+        prev = scaled[-1]
+        rem_slots = count - 1 - idx
+        upper_slot = max(prev + 1, max_allowed - rem_slots)
+        scaled.append(min(max(prev + 1, cand), upper_slot))
+
+    out_chunks: list[str] = []
+    last_end = 0
+    for m, new_sec in zip(matches, scaled):
+        out_chunks.append(text[last_end : m.start(2)])
+        out_chunks.append(format_mmss(float(new_sec)))
+        last_end = m.end(2)
+    out_chunks.append(text[last_end:])
+    return "".join(out_chunks)
+
+
+def _scale_artifact_timestamps_to_media_duration(artifact: AdaptedArtifact) -> None:
+    """Synchronize podcast & video ``show_notes`` / chapter timestamps with actual playable media duration."""
+    if artifact.platform not in (PlatformId.XIAOYUZHOU, PlatformId.BILIBILI, PlatformId.YOUTUBE):
+        return
+    preferred_kinds = ("audio",) if artifact.platform == PlatformId.XIAOYUZHOU else ("video", "audio")
+    media_dur: float | None = None
+    for kind in preferred_kinds:
+        for asset in artifact.assets:
+            if asset.kind == kind and asset.duration_seconds and asset.duration_seconds > 0:
+                media_dur = float(asset.duration_seconds)
+                break
+        if media_dur is not None:
+            break
+
+    if media_dur is None:
+        return
+
+    if artifact.show_notes:
+        artifact.show_notes = _rescale_chapter_block_to_duration(artifact.show_notes, media_dur)
+    if artifact.body_text and artifact.platform in (PlatformId.BILIBILI, PlatformId.YOUTUBE):
+        artifact.body_text = _rescale_chapter_block_to_duration(artifact.body_text, media_dur)
+
+
 def _normalize_artifact_for_platform_spec(artifact: AdaptedArtifact, max_tags: int) -> AdaptedArtifact:
     """Ensure platform-specific weighted lengths, plain-text rules, and tag caps strictly obey PlatformSpec."""
     if max_tags >= 0 and len(artifact.tags) > max_tags:
         artifact.tags = artifact.tags[:max_tags]
 
     artifact.title = clean_cjk_punctuation(artifact.title, strip_trailing_weak=True)
-    artifact.subtitle_or_hook = clean_cjk_punctuation(artifact.subtitle_or_hook)
+    hook_cap = 100 if artifact.platform == PlatformId.XIAOHONGSHU else (110 if artifact.platform == PlatformId.WECHAT_MP else 140)
+    if artifact.platform != PlatformId.X:
+        artifact.subtitle_or_hook = normalize_editorial_hook(artifact.subtitle_or_hook, max_len=hook_cap)
+    else:
+        artifact.subtitle_or_hook = clean_cjk_punctuation(artifact.subtitle_or_hook)
     artifact.body_text = clean_cjk_punctuation(artifact.body_text)
     if artifact.show_notes:
         artifact.show_notes = clean_cjk_punctuation(artifact.show_notes)
     if artifact.thread_items:
         artifact.thread_items = [clean_cjk_punctuation(item) for item in artifact.thread_items]
+
+    _scale_artifact_timestamps_to_media_duration(artifact)
 
     if artifact.platform == PlatformId.XIAOHONGSHU:
         clean_xhs_title = _strip_emoji_for_title(_strip_xhs_raw_markdown(artifact.title))
@@ -323,7 +408,10 @@ def _normalize_artifact_for_platform_spec(artifact: AdaptedArtifact, max_tags: i
         else:
             clean_xhs_title = clean_xhs_title.rstrip(" ，,：:；;、—-｜|.")
         artifact.title = clean_xhs_title or "核心干货图卡拆解"
-        artifact.subtitle_or_hook = clean_cjk_punctuation(_strip_xhs_raw_markdown(artifact.subtitle_or_hook))[:100]
+        artifact.subtitle_or_hook = normalize_editorial_hook(
+            _strip_xhs_raw_markdown(artifact.subtitle_or_hook),
+            max_len=80,
+        )
         artifact.body_text = clean_cjk_punctuation(_strip_xhs_raw_markdown(artifact.body_text))[:1000]
         if artifact.thread_items:
             artifact.thread_items = [
@@ -1729,6 +1817,9 @@ class ContentSpaceService:
                     tags=list(_SEED_DEMO_TAGS),
                     target_audience="多平台内容创作者、AI 应用工程师与独立开发者",
                 )
+                demo_ir.core_thesis = normalize_editorial_hook(demo_ir.core_thesis, max_len=76)
+                for sec in demo_ir.sections:
+                    sec.narration_text = dedupe_slide_narration_subtitle(sec.narration_text, sec.heading) or sec.narration_text
                 media_out = self.settings.media_dir / demo_ir.id
                 artifacts: list[AdaptedArtifact] = self._run_coro_sync(
                     self.orchestrator.adapt_to_platforms(
@@ -1749,6 +1840,27 @@ class ContentSpaceService:
                     self.platform_registry.validate_artifact(art)
                     self.store.save_artifact(art)
                 metrics_dirty = True
+            elif not self._seeded_done:
+                # Self-heal any previously persisted artifacts (e.g. synced timestamps, clean hooks, WeChat duplicate h2)
+                ir_cache: dict[str, CanonicalContentIR | None] = {}
+                for stored_ir in existing_irs:
+                    cleaned_th = normalize_editorial_hook(stored_ir.core_thesis, max_len=76)
+                    if cleaned_th and cleaned_th != stored_ir.core_thesis:
+                        stored_ir.core_thesis = cleaned_th
+                        self.store.save_content_ir(stored_ir)
+                    ir_cache[stored_ir.id] = stored_ir
+
+                for art in self.store.list_artifacts():
+                    before_json = art.model_dump_json()
+                    spec = self.platform_registry.get_spec(art.platform)
+                    _normalize_artifact_for_platform_spec(art, spec.max_tags)
+                    if art.platform == PlatformId.WECHAT_MP and art.rendered_html:
+                        parent_ir = ir_cache.get(art.content_id) or self.store.get_content_ir(art.content_id)
+                        if parent_ir is not None:
+                            art.rendered_html = self.orchestrator.visual_renderer.compile_wechat_html(parent_ir)
+                    self.platform_registry.validate_artifact(art)
+                    if art.model_dump_json() != before_json:
+                        self.store.save_artifact(art)
 
             if not existing_replies:
                 demo_comments = sample_demo_comments()
@@ -2450,7 +2562,7 @@ class ContentSpaceService:
         )
         # Strip pictographic Emoji & awkward double punctuation from fields rendered onto Pillow CJK canvases
         ir.title = clean_cjk_punctuation(_strip_emoji_for_title(ir.title) or clean_title, strip_trailing_weak=True)
-        ir.core_thesis = clean_cjk_punctuation(_strip_emoji_for_title(ir.core_thesis))
+        ir.core_thesis = normalize_editorial_hook(_strip_emoji_for_title(ir.core_thesis), max_len=76)
         ir.tags = [
             t
             for t in (clean_cjk_punctuation(_strip_emoji_for_title(tag), strip_trailing_weak=True) for tag in ir.tags)
@@ -2466,7 +2578,8 @@ class ContentSpaceService:
                 for kp in (clean_cjk_punctuation(_strip_emoji_for_title(pt)) for pt in sec.key_points)
                 if kp
             ]
-            sec.narration_text = clean_cjk_punctuation(_strip_emoji_for_title(sec.narration_text))
+            cleaned_narr = clean_cjk_punctuation(_strip_emoji_for_title(sec.narration_text))
+            sec.narration_text = dedupe_slide_narration_subtitle(cleaned_narr, sec.heading) or cleaned_narr
 
         if validated_assets:
             ir.source_assets = validated_assets
