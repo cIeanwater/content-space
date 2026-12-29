@@ -776,6 +776,33 @@ def test_ux_audit_favicon_jargon_sanitization_warning_humanization_and_wechat_de
     modal_fn = _extract_js_function_body(js, "renderArtifactDetailModal")
     assert "humanizeValidationWarning(" in modal_fn
 
+    # UX audit & Round-2 Apple Design Director polish checks
+    assert "color-scheme: light;" in html
+    assert "color-scheme: dark;" in html
+    assert ".preview-card-thumb.is-video-thumb img" in html
+    assert "border-radius: 14px;" in html
+
+    visual_fn = _extract_js_function_body(js, "resolveCardPreviewVisual")
+    assert "is-video-thumb" in visual_fn
+    assert "white-space:nowrap;flex-shrink:0;\">&lt;/&gt; 技术博文" in visual_fn
+    assert 'style="bottom:48px;"' not in visual_fn
+    assert 'style="right:7px;bottom:7px;">2.35:1 图文' in visual_fn
+
+    xhs_fn = _extract_js_function_body(js, "renderXiaohongshuCard")
+    assert '!cur.url ? \'<span class="xhs-counter">\'' in xhs_fn
+
+    engage_fn = _extract_js_function_body(js, "renderEngageWorkspace")
+    assert 'class="plat-dot" data-plat="' in engage_fn
+    assert 'class="plat-dot" data-plat="' in modal_fn
+
+    portal_fn = _extract_js_function_body(js, "renderPortalWorkspace")
+    assert "stripLeadingThreadNumber(" in portal_fn
+    assert "object-fit: contain;" in html
+
+    add_asset_fn = _extract_js_function_body(js, "addOrUpdateStagedAsset")
+    assert "state.stagedAssets.concat([assetEntry])" in add_asset_fn
+    assert "upsertById(state.stagedAssets" not in add_asset_fn
+
     # 4. WeChat mobile preview deduplication: single copy-wechat-html action (in modal footer only) & !useRenderedHtml hook guard
     wechat_fn = _extract_js_function_body(js, "renderWechatMpCard")
     assert 'data-action="copy-wechat-html"' not in wechat_fn
