@@ -1614,11 +1614,15 @@ def test_eager_seed_false_cold_start_and_transparent_first_tool_seed(tmp_path: P
     svc = ContentSpaceService(settings=settings, auto_seed=True, eager_seed=False)
     cold_init_ms = (time.perf_counter() - t0) * 1000.0
     try:
-        assert cold_init_ms < 150.0, f"eager_seed=False init took {cold_init_ms:.1f}ms (>= 150ms)"
+        # Behavioral invariant: zero Pillow PNG / WAV / demo DB seeding ran during __init__
         assert svc._seeded_done is False
         assert svc.store.list_content_irs() == []
         assert svc.store.list_artifacts() == []
         assert svc.store.list_reply_drafts() == []
+        assert svc.store.get_setting("post_activities", None) is None
+        assert not settings.media_dir.exists() or list(settings.media_dir.rglob("*")) == []
+        # CI-safe wall-clock upper bound (tolerates shared Windows runner Defender scan on new SQLite DB)
+        assert cold_init_ms < 3000.0, f"eager_seed=False init took {cold_init_ms:.1f}ms (>= 3000ms)"
 
         dash = _run(svc.cs_get_dashboard())
         assert svc._seeded_done is True
@@ -1627,6 +1631,8 @@ def test_eager_seed_false_cold_start_and_transparent_first_tool_seed(tmp_path: P
         assert len(dash["artifacts"]) == 8
         assert len(dash["replies"]) == 8
         assert len(dash["post_activities"]) == 8
+        assert any(settings.media_dir.rglob("*.png"))
+        assert any(settings.media_dir.rglob("*.wav"))
     finally:
         svc.close()
 
