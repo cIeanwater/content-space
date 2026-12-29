@@ -54,6 +54,10 @@ EXPECTED_13_TOOLS: tuple[str, ...] = (
     "cs_get_platform_feed",
     "cs_polish_content",
     "cs_stage_media",
+    "cs_refine_artifact",
+    "cs_export_zip",
+    "cs_ping_model",
+    "cs_launch_platform_studio",
 )
 
 EXPECTED_DASHBOARD_KEYS: set[str] = {
@@ -2074,12 +2078,22 @@ def test_cs_polish_content_offline_styles_kinds_and_web_dispatch(tmp_path: Path)
                 )
                 assert set(out.keys()) == {
                     "polished_title",
+                    "title_suggestions",
                     "polished_text",
                     "summary_note",
                     "model_used",
                     "thinking_level",
                 }
                 assert out["polished_title"].strip()
+                assert isinstance(out["title_suggestions"], list)
+                assert len(out["title_suggestions"]) == 3
+                assert len(set(out["title_suggestions"])) == 3
+                for sugg in out["title_suggestions"]:
+                    assert sugg.strip()
+                    assert sugg != out["polished_title"]
+                    assert "✨" not in sugg and "🚀" not in sugg and "🔥" not in sugg
+                    for bad_punct in ("？；", "！；", "。，", "？。"):
+                        assert bad_punct not in sugg
                 assert out["polished_text"].strip()
                 assert out["summary_note"].strip()
                 # Never wrap editorial output in ugly debug banners
@@ -2495,3 +2509,354 @@ def test_ux_audit_regressions_favicon_emoji_stripping_xhs_x_normalization_and_ze
         assert all("**" not in item for item in x_art.thread_items)
     finally:
         svc.close()
+
+
+# =====================================================================
+# 8. v0.3.0 Extreme Engine Upgrades:
+#    3-Title Suggestions, Single-Platform Refinement, One-Click ZIP Export,
+#    XHigh Thinking + Model Ping, Platform Portal Launcher & Python 3.11 AST Check
+# =====================================================================
+
+
+def test_v03_title_suggestions_refine_artifact_export_zip_xhigh_ping_and_portal(
+    tmp_path: Path,
+) -> None:
+    import io
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from urllib.parse import unquote
+    import zipfile
+
+    from content_space.core.router import map_thinking_level_for_sdk, normalize_thinking_level
+
+    # 1) XHigh thinking level normalization & SDK mapping
+    assert normalize_thinking_level("xhigh") == "xhigh"
+    assert normalize_thinking_level("X-High") == "xhigh"
+    assert map_thinking_level_for_sdk("low") == "minimal"
+    assert map_thinking_level_for_sdk("medium") == "medium"
+    assert map_thinking_level_for_sdk("high") == "high"
+    assert map_thinking_level_for_sdk("xhigh") == "high"
+
+    svc = _make_isolated_service(
+        tmp_path,
+        environ={"GEMINI_API_KEY": SYNTHETIC_FAKE_GEMINI_KEY},
+        auto_seed=True,
+    )
+    app = create_web_app(service=svc)
+
+    try:
+        # 2) Persist xhigh via cs_update_routes + verify cs_ping_model offline & mocked live
+        rte = _run(
+            svc.cs_update_routes(
+                model_mode="antigravity",
+                antigravity_model="Carbon",
+                thinking_level="xhigh",
+            )
+        )
+        assert rte["model_mode_config"]["thinking_level"] == "xhigh"
+
+        ping_offline = _run(
+            svc.dispatch_tool(
+                "cs_ping_model",
+                {"model": "Neon", "thinking_level": "xhigh", "allow_live_api": False},
+            )
+        )
+        assert ping_offline["ok"] is True
+        assert ping_offline["live_connected"] is False
+        assert ping_offline["thinking_level"] == "xhigh"
+        assert ping_offline["latency_ms"] > 0
+        assert "gemini-4-neon" in ping_offline["model_used"]
+        assert SYNTHETIC_FAKE_GEMINI_KEY not in json.dumps(ping_offline)
+
+        mock_ping_client = MagicMock()
+        mock_ping_client.interactions.create.side_effect = [
+            RuntimeError("400 INVALID_ARGUMENT: thinking_level unsupported"),
+            SimpleNamespace(
+                output_text="OK",
+                usage=SimpleNamespace(total_input_tokens=10, total_output_tokens=2),
+            ),
+        ]
+        with patch("google.genai.Client", return_value=mock_ping_client):
+            ping_live = _run(
+                svc.cs_ping_model(model="Carbon", thinking_level="xhigh", allow_live_api=True)
+            )
+            assert ping_live["ok"] is True
+            assert ping_live["live_connected"] is True
+            assert ping_live["model_used"] == "gemini-4-carbon"
+            assert ping_live["thinking_level"] == "xhigh"
+            assert ping_live["latency_ms"] > 0
+            assert SYNTHETIC_FAKE_GEMINI_KEY not in json.dumps(ping_live)
+            assert mock_ping_client.interactions.create.call_count == 2
+            assert mock_ping_client.interactions.create.call_args_list[0].kwargs["generation_config"] == {
+                "thinking_level": "high"
+            }
+
+        # 3) Live LLM cs_polish_content with Emoji & partial title_suggestions -> sanitized 3 distinct titles
+        mock_polish_client = MagicMock()
+        mock_polish_client.interactions.create.return_value = SimpleNamespace(
+            output_text=json.dumps(
+                {
+                    "polished_title": "极简内容系统？；✨",
+                    "title_suggestions": [
+                        "✨观点洞察型：把精力留给真正的思考？；",
+                        "故事共鸣型：告别八端手工排版的深夜焦虑！；",
+                    ],
+                    "polished_text": "真正好的创作系统从不打扰思考。，",
+                    "summary_note": "提炼了核心标题与备选方案",
+                },
+                ensure_ascii=False,
+            ),
+            usage=SimpleNamespace(total_input_tokens=80, total_output_tokens=60),
+        )
+        with patch("google.genai.Client", return_value=mock_polish_client):
+            pol = _run(
+                svc.cs_polish_content(
+                    raw_text="真正好的创作系统从不打扰思考",
+                    title="极简内容系统",
+                    thinking_level="xhigh",
+                    allow_live_api=True,
+                )
+            )
+            assert pol["polished_title"] == "极简内容系统？"
+            assert len(pol["title_suggestions"]) == 3
+            assert len(set(pol["title_suggestions"])) == 3
+            for s in pol["title_suggestions"]:
+                assert "✨" not in s and "？；" not in s and "！；" not in s
+                assert not s.startswith(("观点洞察型", "故事共鸣型", "干货直给型"))
+
+        # 4) Single-platform natural-language refinement (cs_refine_artifact) across platforms
+        dash = _run(svc.cs_get_dashboard())
+        by_plat = {a["platform"]: a for a in dash["artifacts"]}
+
+        for plat_key, inst in (
+            ("wechat_mp", "更口语亲切，增加真实创作者温度"),
+            ("x", "双语表达，更精炼有冲击力"),
+            ("xiaohongshu", "更精炼，突出收藏干货感"),
+            ("csdn", "更有深度，强调工程边界"),
+            ("youtube", "更吸睛的开场钩子"),
+        ):
+            target_art = by_plat[plat_key]
+            ref_res = _run(
+                svc.dispatch_tool(
+                    "cs_refine_artifact",
+                    {
+                        "artifact_id": target_art["id"],
+                        "instruction": inst,
+                        "allow_live_api": False,
+                    },
+                )
+            )
+            assert set(ref_res.keys()) >= {"artifact", "artifacts", "summary_note", "model_used"}
+            updated_art = ref_res["artifact"]
+            assert updated_art["id"] == target_art["id"]
+            assert updated_art["platform"] == plat_key
+            assert updated_art["validation_passed"] is True, updated_art["validation_warnings"]
+            assert len(ref_res["artifacts"]) == 8
+            if plat_key == "wechat_mp":
+                assert "<section" in updated_art["rendered_html"]
+                assert "http://" not in updated_art["body_text"]
+            elif plat_key == "x":
+                assert updated_art["thread_items"][0].startswith("1/")
+                assert len(updated_art["body_text"]) <= 240
+            elif plat_key == "xiaohongshu":
+                assert len(updated_art["title"]) <= 20
+            elif plat_key == "csdn":
+                assert updated_art["body_text"].startswith("[TOC]")
+                assert "```" in updated_art["body_text"]
+            elif plat_key == "youtube":
+                assert "00:00" in updated_art["show_notes"]
+
+        with pytest.raises(ValueError):
+            _run(svc.cs_refine_artifact(artifact_id="", instruction="更精炼", allow_live_api=False))
+        with pytest.raises(ValueError):
+            _run(svc.cs_refine_artifact(artifact_id=by_plat["zhihu"]["id"], instruction="   ", allow_live_api=False))
+        with pytest.raises(ValueError):
+            _run(svc.cs_refine_artifact(artifact_id="art_missing_404", instruction="更精炼", allow_live_api=False))
+
+        # 5) Platform Studio Portal Launcher (cs_launch_platform_studio) across all 8 platforms & 4 destinations
+        for pid in PlatformId:
+            for dest in ("publish", "comments", "analytics", "home"):
+                portal = _run(
+                    svc.dispatch_tool(
+                        "cs_launch_platform_studio",
+                        {"platform": pid.value, "destination": dest},
+                    )
+                )
+                assert portal["platform"] == pid.value
+                assert portal["destination"] == dest
+                assert portal["target_url"].startswith("https://")
+                assert set(portal["all_urls"].keys()) == {"publish", "comments", "analytics", "home"}
+                assert portal["target_url"] == portal["all_urls"][dest]
+                assert portal["body_to_copy"] != ""
+                if pid == PlatformId.X:
+                    assert portal["prefilled_url"].startswith("https://x.com/intent/tweet?text=")
+                    decoded_tweet = unquote(portal["prefilled_url"].split("text=", 1)[1])
+                    assert decoded_tweet.startswith("1/")
+                else:
+                    assert portal["prefilled_url"] == ""
+
+        with pytest.raises(ValueError):
+            _run(svc.cs_launch_platform_studio(platform="zhihu", destination="invalid_dest"))
+
+        # 6) One-Click Multi-Platform ZIP Export (cs_export_zip + GET /api/export-zip)
+        # Adapt a quick L1 video + podcast + cards IR so the ZIP includes MP4 + WAV + PNGs + HTML + MD
+        l1_adapted = _run(
+            svc.cs_adapt_content(
+                title="全模态一键打包导出测试",
+                raw_text="## 核心章节\n\n验证 PNG 图卡、WAV 播客与 MP4 视频全部打包进同一 ZIP。\n\n```python\nprint('ok')\n```",
+                target_platforms= [p.value for p in PlatformId],
+                video_tier="l1_motion_slides",
+                allow_live_api=False,
+            )
+        )
+        l1_cid = l1_adapted["content_ir"]["id"]
+
+        zip_meta = _run(svc.dispatch_tool("cs_export_zip", {"content_id": l1_cid}))
+        assert zip_meta["content_id"] == l1_cid
+        assert zip_meta["download_url"] == f"/api/export-zip?content_id={l1_cid}"
+        assert zip_meta["file_count"] >= 20
+        assert zip_meta["size_bytes"] > 10_000
+        assert Path(zip_meta["zip_path"]).is_file()
+
+        # Omitted content_id exports the latest Content IR cleanly
+        latest_zip_meta = _run(svc.cs_export_zip())
+        assert latest_zip_meta["content_id"] == l1_cid
+
+        with TestClient(app) as client:
+            r_zip = client.get("/api/export-zip", params={"content_id": l1_cid})
+            assert r_zip.status_code == 200
+            assert r_zip.headers["content-type"].startswith("application/zip")
+            assert f"content-space-{l1_cid}.zip" in r_zip.headers.get("content-disposition", "")
+
+            with zipfile.ZipFile(io.BytesIO(r_zip.content), "r") as zf:
+                names = set(zf.namelist())
+                assert "manifest.json" in names
+                assert "README_发布总览.md" in names
+                for pid in PlatformId:
+                    assert any(n.startswith(f"{pid.value}/") for n in names), f"Missing folder for {pid.value}"
+                assert any(n.endswith(".png") for n in names)
+                assert any(n.endswith(".wav") for n in names)
+                assert any(n.endswith(".mp4") for n in names)
+                assert any(n.endswith(".html") for n in names)
+                assert not any(".env" in n or n.endswith(".db") for n in names)
+                manifest_data = json.loads(zf.read("manifest.json").decode("utf-8"))
+                assert manifest_data["content_id"] == l1_cid
+                assert manifest_data["platform_count"] == 8
+                assert SYNTHETIC_FAKE_GEMINI_KEY not in zf.read("manifest.json").decode("utf-8")
+
+            r_zip_latest = client.get("/api/export-zip")
+            assert r_zip_latest.status_code == 200
+            assert r_zip_latest.headers["content-type"].startswith("application/zip")
+
+            r_zip_missing = client.get("/api/export-zip", params={"content_id": "ir_nonexistent_404"})
+            assert r_zip_missing.status_code == 404
+
+            r_zip_bad = client.get("/api/export-zip", params={"content_id": "../.env"})
+            assert r_zip_bad.status_code == 400
+
+            # Also verify Web POST endpoints for all 4 new tools
+            r_web_ping = client.post(
+                "/api/tools/cs_ping_model",
+                json={"model": "Hydrogen", "thinking_level": "xhigh", "allow_live_api": False},
+            )
+            assert r_web_ping.status_code == 200 and r_web_ping.json()["ok"] is True
+
+            r_web_portal = client.post(
+                "/api/tools/cs_launch_platform_studio",
+                json={"platform": "x", "destination": "publish"},
+            )
+            assert r_web_portal.status_code == 200
+            assert r_web_portal.json()["prefilled_url"].startswith("https://x.com/intent/tweet?text=")
+
+            r_web_refine = client.post(
+                "/api/tools/cs_refine_artifact",
+                json={
+                    "artifact_id": l1_adapted["artifacts"][0]["id"],
+                    "instruction": "更精炼",
+                    "allow_live_api": False,
+                },
+            )
+            assert r_web_refine.status_code == 200
+            assert r_web_refine.json()["artifact"]["validation_passed"] is True
+
+        # 7) Round-2 Editorial Polish Verification:
+        #    xiaoyuzhou / bilibili / youtube show_notes timestamps strictly < actual audio/video duration_seconds!
+        arts_l1 = {a["platform"]: a for a in l1_adapted["artifacts"]}
+        for media_plat, media_kind in (
+            ("xiaoyuzhou", "audio"),
+            ("bilibili", "video"),
+            ("youtube", "video"),
+        ):
+            mart = arts_l1[media_plat]
+            assert mart["validation_passed"] is True, mart["validation_warnings"]
+            m_asset = next(a for a in mart["assets"] if a["kind"] == media_kind)
+            actual_dur = float(m_asset["duration_seconds"])
+            ts_matches = [
+                int(mm) * 60 + int(ss)
+                for mm, ss in (
+                    t.split(":")
+                    for t in __import__("re").findall(r"(?m)^\s*(?:[-*•]\s*)?(\d{2}:\d{2})(?=\s)", mart["show_notes"])
+                )
+            ]
+            assert len(ts_matches) >= 2
+            assert ts_matches[0] == 0
+            assert ts_matches == sorted(set(ts_matches))
+            assert ts_matches[-1] < actual_dur, (
+                f"{media_plat} show_notes max timestamp {ts_matches[-1]}s exceeds actual {actual_dur}s!"
+            )
+
+        for art_item in l1_adapted["artifacts"]:
+            hook = art_item["subtitle_or_hook"]
+            assert not hook.endswith(("；", ";", "，", ","))
+            assert not hook.startswith("...")
+    finally:
+        svc.close()
+
+
+def test_python_311_ast_and_fstring_backslash_safety() -> None:
+    """Guarantee 100% Python 3.11 syntax compatibility (zero backslashes inside f-string expressions)."""
+    import ast
+    import io
+    import tokenize
+
+    repo_root = Path(__file__).resolve().parents[1]
+    py_files: list[Path] = []
+    for folder in ("src", "tests", "scripts"):
+        root_dir = repo_root / folder
+        if root_dir.is_dir():
+            py_files.extend(p for p in root_dir.rglob("*.py") if "__pycache__" not in p.parts)
+
+    assert len(py_files) >= 15
+    fstring_Middle = getattr(tokenize, "FSTRING_MIDDLE", None)
+    fstring_Start = getattr(tokenize, "FSTRING_START", None)
+    fstring_End = getattr(tokenize, "FSTRING_END", None)
+
+    violations: list[str] = []
+    for py_path in py_files:
+        source = py_path.read_text(encoding="utf-8")
+        rel = py_path.relative_to(repo_root).as_posix()
+        # 1. Valid Python AST
+        ast.parse(source, filename=rel)
+
+        # 2. Check Python 3.12+ PEP 701 f-string tokens (or Python 3.11 STRING tokens) for `\` inside `{...}`
+        if fstring_Start is not None and fstring_End is not None:
+            tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+            fstring_depth = 0
+            brace_depth_stack: list[int] = []
+            for tok in tokens:
+                ttype, tstr, (lineno, _col), _, _ = tok
+                if ttype == fstring_Start:
+                    fstring_depth += 1
+                    brace_depth_stack.append(0)
+                elif ttype == fstring_End and brace_depth_stack:
+                    fstring_depth -= 1
+                    brace_depth_stack.pop()
+                elif brace_depth_stack and ttype != fstring_Middle:
+                    if ttype == tokenize.OP and tstr == "{":
+                        brace_depth_stack[-1] += 1
+                    elif ttype == tokenize.OP and tstr == "}":
+                        brace_depth_stack[-1] = max(0, brace_depth_stack[-1] - 1)
+                    elif brace_depth_stack[-1] > 0 and "\\" in tstr:
+                        violations.append(f"{rel}:{lineno}: backslash inside f-string expression token {tstr!r}")
+
+    assert not violations, "Python 3.11 incompatible f-string backslash(es):\n" + "\n".join(violations)

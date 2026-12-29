@@ -35,6 +35,10 @@ REQUIRED_TOOLS = (
     "cs_get_platform_feed",
     "cs_polish_content",
     "cs_stage_media",
+    "cs_refine_artifact",
+    "cs_export_zip",
+    "cs_ping_model",
+    "cs_launch_platform_studio",
 )
 
 REQUIRED_SEP1865_METHODS = (
@@ -66,10 +70,13 @@ class _StrictBundleParser(HTMLParser):
         self.external_tags: list[tuple[str, dict[str, str | None]]] = []
         self.script_blocks: int = 0
         self.style_blocks: int = 0
+        self.iframe_blocks: int = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = dict(attrs)
         lower_tag = tag.lower()
+        if lower_tag == "iframe":
+            self.iframe_blocks += 1
         if lower_tag == "script":
             self.script_blocks += 1
             if "src" in attr_map:
@@ -177,6 +184,7 @@ def test_strict_csp_zero_external_dependencies_and_zero_secrets() -> None:
     assert parser.external_tags == []
     assert parser.style_blocks == 1
     assert parser.script_blocks == 1
+    assert parser.iframe_blocks == 0, "Must never embed external platforms in broken X-Frame-Options iframes"
 
     assert "GEMINI_API_KEY" not in html
     assert "OPENAI_API_KEY" not in html
@@ -202,19 +210,25 @@ def test_dual_bridge_sep1865_and_rest_endpoints() -> None:
     assert listener_pos < try_mcp_pos
 
 
-def test_minimalist_three_tab_ia_and_complete_jargon_elimination() -> None:
-    """Verify clean 3-tab IA (创作与分发 / 评论与数据 / 模型设置), history drawer, and zero developer clutter."""
+def test_minimalist_four_tab_ia_visual_craft_and_complete_jargon_elimination() -> None:
+    """Verify clean 4-pill IA (创作与分发 / 平台直达 / 评论与数据 / 模型设置), frosted glass & spring tokens, and zero clutter."""
     html = get_app_html()
 
-    # Exactly 3 top-level workspaces & navigation tabs
-    for ws_id in ("ws-studio", "ws-engage", "ws-settings"):
+    # Frosted glass topbar, spring curve & calm shimmer skeleton
+    assert "backdrop-filter: blur(16px)" in html
+    assert "cubic-bezier(0.22, 1, 0.36, 1)" in html
+    assert "@keyframes calmShimmer" in html
+    assert '[data-theme="dark"]' in html
+
+    # Exactly 4 top-level workspaces & navigation tabs
+    for ws_id in ("ws-studio", "ws-portal", "ws-engage", "ws-settings"):
         assert f'id="{ws_id}"' in html
 
     nav_block_match = re.search(r'<nav\s+class="nav-pills"[^>]*>(.*?)</nav>', html, flags=re.S | re.I)
     assert nav_block_match, "Missing .nav-pills top navigation"
     nav_tabs = re.findall(r'data-tab="([a-z]+)"', nav_block_match.group(1))
-    assert nav_tabs == ["studio", "engage", "settings"]
-    for label in ("创作与分发", "评论与数据", "模型设置"):
+    assert nav_tabs == ["studio", "portal", "engage", "settings"]
+    for label in ("创作与分发", "平台直达", "评论与数据", "模型设置"):
         assert label in nav_block_match.group(1)
 
     # Subtle History picker popover instead of permanent left sidebar
@@ -248,10 +262,10 @@ def test_minimalist_three_tab_ia_and_complete_jargon_elimination() -> None:
         assert token not in html, f"Found developer clutter token that must be eliminated: {token}"
 
 
-def test_all_fifteen_tools_and_domain_contracts_wired() -> None:
+def test_all_nineteen_tools_and_domain_contracts_wired() -> None:
     html = get_app_html()
     js = _extract_inline_js(html)
-    assert len(REQUIRED_TOOLS) == 15
+    assert len(REQUIRED_TOOLS) == 19
 
     for tool_name in REQUIRED_TOOLS:
         assert f'"{tool_name}"' in js, f"Missing backend tool invocation/reference: {tool_name}"
@@ -331,7 +345,16 @@ def test_studio_canvas_media_upload_and_ai_polish_flow() -> None:
     assert "summary_note" in slot_fn
     assert "polished_title" in slot_fn
     assert "polished_text" in slot_fn
+    assert "title_suggestions" in slot_fn
+    assert "✦ 备选标题 " in slot_fn
+    assert 'data-action="select-polish-title"' in slot_fn
     assert "↺ 撤回润色" in html
+
+    select_title_fn = _extract_js_function_body(js, "selectPolishTitle")
+    assert "selected_title" in select_title_fn
+    assert 'getElementById("studio-title")' in select_title_fn
+    assert 'id="studio-canvas-card"' in html
+    assert "setCanvasDragHighlight(" in js
 
 
 def test_platform_selection_collapsed_tuning_and_adapt_contract() -> None:
@@ -367,7 +390,7 @@ def test_platform_selection_collapsed_tuning_and_adapt_contract() -> None:
 
 
 def test_preview_card_wall_detail_modal_and_high_res_media_streaming() -> None:
-    """Verify Step 3 preview card wall, #artifact-detail-modal navigation, and /api/media streaming priority."""
+    """Verify differentiated 8-platform preview wall, 1-click ZIP export, modal AI refine, and /api/media streaming."""
     html = get_app_html()
     js = _extract_inline_js(html)
 
@@ -379,6 +402,39 @@ def test_preview_card_wall_detail_modal_and_high_res_media_streaming() -> None:
     assert "复制内容" in js
     assert "复制富文本 HTML" in js
     assert "导出发布包 / 发布" in js
+    assert "复制并直达后台 ↗" in js
+
+    # Differentiated native platform card faces (text/thread-native vs visual/audio/video)
+    visual_fn = _extract_js_function_body(js, "resolveCardPreviewVisual")
+    assert "preview-face-x" in visual_fn and "串推" in visual_fn
+    assert "preview-face-zhihu" in visual_fn and "知乎专栏" in visual_fn
+    assert "preview-face-csdn" in visual_fn and "技术博文" in visual_fn
+    assert "preview-face-xhs" in visual_fn and "张图卡" in visual_fn
+    assert "preview-face-wechat" in visual_fn and "2.35:1 图文" in visual_fn
+    assert "preview-face-podcast" in visual_fn and "🔊 播客音频" in visual_fn
+    assert "▶ 视频 " in visual_fn
+
+    # One-click all-platform ZIP export button & cs_export_zip + /api/export-zip wiring
+    wall_fn = _extract_js_function_body(js, "renderStudioPreviewWall")
+    assert "📦 一键打包下载全部素材 (.zip)" in wall_fn
+    assert 'data-action="export-all-zip"' in wall_fn
+    zip_fn = _extract_js_function_body(js, "runExportAllZip")
+    assert 'callTool("cs_export_zip"' in zip_fn
+    assert '"/api/export-zip"' in zip_fn
+    assert "zip_path" in zip_fn
+
+    # Single-platform AI refinement bar inside #artifact-detail-modal + keyboard guard
+    modal_fn = _extract_js_function_body(js, "renderArtifactDetailModal")
+    assert "✨ AI 单平台定向微调" in modal_fn
+    for chip_label in ("更精炼简短", "更口语亲切", "强化深度干货", "更有互动网感"):
+        assert chip_label in modal_fn
+    assert "输入微调想法，回车单独重铸当前平台…" in modal_fn
+    assert 'id="modal-refine-input"' in modal_fn
+    refine_fn = _extract_js_function_body(js, "runRefineArtifact")
+    assert 'callTool("cs_refine_artifact"' in refine_fn
+    assert "artifact_id:" in refine_fn and "instruction:" in refine_fn and "allow_live_api: true" in refine_fn
+    assert 'e.key === "ArrowLeft" || e.key === "ArrowRight"' in js
+    assert "!isEditableTarget(e.target)" in js
 
     # High-res media streaming priority in Web mode + MIME-by-kind data: validation in MCP mode
     resolve_body = _extract_js_function_body(js, "resolveAssetUrl")
@@ -393,6 +449,32 @@ def test_preview_card_wall_detail_modal_and_high_res_media_streaming() -> None:
     assert 'poster="' in cinema_body
 
 
+def test_safari_arc_platform_browser_portal_and_companion_launcher() -> None:
+    """Verify Tab 2 (平台直达) Safari/Arc browser dock, co-pilot copy pills, X prefill, and companion window."""
+    html = get_app_html()
+    js = _extract_inline_js(html)
+
+    portal_fn = _extract_js_function_body(js, "renderPortalWorkspace")
+    for dest_label in ("✍️ 创作发布页", "💬 评论后台", "📊 数据中心", "🏠 平台首页"):
+        assert dest_label in js
+    assert "🌐 打开应用窗口 ↗" in portal_fn
+    assert "发稿伴侣工作区" in portal_fn
+    for pill_label in ("复制标题", "复制正文 / 富文本 HTML", "复制话题标签", "下载该端素材"):
+        assert pill_label in portal_fn
+    assert "一键复制文案并打开 " in portal_fn
+
+    url_fn = _extract_js_function_body(js, "resolvePortalTargetUrl")
+    assert "https://x.com/intent/tweet?text=" in url_fn
+
+    companion_fn = _extract_js_function_body(js, "openPlatformCompanionWindow")
+    assert '"cs_platform_companion"' in companion_fn
+    assert '"popup=yes,width=1140,height=860"' in companion_fn
+    assert "bridge.openExternalUrl(cleanUrl)" in companion_fn
+
+    launch_fn = _extract_js_function_body(js, "launchPlatformPortalAction")
+    assert 'callTool("cs_launch_platform_studio"' in launch_fn
+
+
 def test_engage_workspace_comments_persona_modal_and_direct_reply() -> None:
     """Verify clean Tab 2 (评论与数据), persona modal, auto-refresh lifecycle, and direct reply receipts."""
     html = get_app_html()
@@ -404,8 +486,15 @@ def test_engage_workspace_comments_persona_modal_and_direct_reply() -> None:
         "全部最新评论",
         "已回复记录",
         "⚙️ 各平台回复人设",
+        "更温暖",
+        "更专业",
+        "更简短",
     ):
         assert label in js
+
+    tone_fn = _extract_js_function_body(js, "buildToneAdjustedReply")
+    assert 'tone === "warmer"' in tone_fn
+    assert 'tone === "professional"' in tone_fn
 
     assert 'id="persona-modal"' in html
     assert 'callTool("cs_update_persona"' in js
@@ -447,9 +536,16 @@ def test_antigravity_model_and_thinking_level_settings() -> None:
         ("low", "Low (极速)"),
         ("medium", "Medium (均衡)"),
         ("high", "High (深度思考)"),
+        ("xhigh", "XHigh (极限深思)"),
     ):
         assert f'id: "{level_id}"' in js
         assert level_label in js
+
+    assert "⚡ 测试模型响应" in js
+    ping_fn = _extract_js_function_body(js, "runPingAntigravityModel")
+    assert 'callTool("cs_ping_model"' in ping_fn
+    assert "model:" in ping_fn and "thinking_level:" in ping_fn and "allow_live_api: true" in ping_fn
+    assert "latency_ms" in ping_fn
 
     routes_windows = _extract_call_tool_windows(js, "cs_update_routes", span=340)
     assert 'model_mode: "antigravity"' in routes_windows
@@ -679,6 +775,33 @@ def test_ux_audit_favicon_jargon_sanitization_warning_humanization_and_wechat_de
     assert "检测到未转换的 Markdown 符号" in warn_fn
     modal_fn = _extract_js_function_body(js, "renderArtifactDetailModal")
     assert "humanizeValidationWarning(" in modal_fn
+
+    # UX audit & Round-2 Apple Design Director polish checks
+    assert "color-scheme: light;" in html
+    assert "color-scheme: dark;" in html
+    assert ".preview-card-thumb.is-video-thumb img" in html
+    assert "border-radius: 14px;" in html
+
+    visual_fn = _extract_js_function_body(js, "resolveCardPreviewVisual")
+    assert "is-video-thumb" in visual_fn
+    assert "white-space:nowrap;flex-shrink:0;\">&lt;/&gt; 技术博文" in visual_fn
+    assert 'style="bottom:48px;"' not in visual_fn
+    assert 'style="right:7px;bottom:7px;">2.35:1 图文' in visual_fn
+
+    xhs_fn = _extract_js_function_body(js, "renderXiaohongshuCard")
+    assert '!cur.url ? \'<span class="xhs-counter">\'' in xhs_fn
+
+    engage_fn = _extract_js_function_body(js, "renderEngageWorkspace")
+    assert 'class="plat-dot" data-plat="' in engage_fn
+    assert 'class="plat-dot" data-plat="' in modal_fn
+
+    portal_fn = _extract_js_function_body(js, "renderPortalWorkspace")
+    assert "stripLeadingThreadNumber(" in portal_fn
+    assert "object-fit: contain;" in html
+
+    add_asset_fn = _extract_js_function_body(js, "addOrUpdateStagedAsset")
+    assert "state.stagedAssets.concat([assetEntry])" in add_asset_fn
+    assert "upsertById(state.stagedAssets" not in add_asset_fn
 
     # 4. WeChat mobile preview deduplication: single copy-wechat-html action (in modal footer only) & !useRenderedHtml hook guard
     wechat_fn = _extract_js_function_body(js, "renderWechatMpCard")

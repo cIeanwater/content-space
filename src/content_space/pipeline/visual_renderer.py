@@ -28,7 +28,21 @@ from content_space.contracts import (
 )
 
 ASSET_PREVIEW_MAX_BYTES: int = 11_500
+VIDEO_PLAYER_SAFE_ZONE_RATIO: float = 0.145
+VIDEO_PLAYER_MIN_SAFE_PX: int = 104
 _DATA_JPEG_PREFIX: str = "data:image/jpeg;base64,"
+_PUNCT_PROTECTED_SPAN_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`|https?://\S+)")
+_RAW_FILENAME_EXT_RE = re.compile(
+    r"(?:^|[/\\])[^/\\\n]{1,120}\."
+    r"(?:png|jpe?g|webp|gif|bmp|svg|tiff?|heic|heif|avif|mp4|mov|webm|mkv|avi|m4v|wav|mp3|m4a|aac|ogg|opus|flac|pdf|md|txt|json|zip)"
+    r"[?？!！。，,;；\s]*$",
+    re.IGNORECASE,
+)
+_AUTO_CAMERA_STEM_RE = re.compile(
+    r"^(?:IMG|DSC|DCIM|PXL|VID|MOV|MVI|Screenshot|CleanShot|Screen[_-]?Shot|sample[_-]?upload|upload|image|photo|asset)"
+    r"[_-]?\d[0-9A-Za-z._-]*$",
+    re.IGNORECASE,
+)
 
 # Cross-platform CJK font search priority (Windows first, then macOS, then Linux)
 _BOLD_FONT_CANDIDATES: tuple[str, ...] = (
@@ -185,6 +199,120 @@ _UNCLOSED_DANGEROUS_TAIL_RE = re.compile(
 _MD_IMAGE_ANY_RE = re.compile(r"!\[([^\]]*)\]\(\s*((?:[^()\s]|\([^()\s]*\))*)\s*\)")
 _MD_LINK_ANY_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(\s*((?:[^()\s]|\([^()\s]*\))*)\s*\)")
 _BARE_URL_RE = re.compile(r"(?<![\"'=(A-Za-z0-9])(https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+)")
+
+
+def clean_cjk_punctuation(text: str, *, strip_trailing_weak: bool = False) -> str:
+    """Eliminate awkward compound CJK punctuation (e.g. ``？；``, ``！；``, ``。，``, ``？。``).
+
+    Preserves fenced/inline code spans, URLs, and standard CJK ellipses ``……``.
+    """
+    if not text:
+        return ""
+    parts = _PUNCT_PROTECTED_SPAN_RE.split(text)
+    cleaned_parts: list[str] = []
+    for idx, seg in enumerate(parts):
+        if idx % 2 == 1 or not seg:
+            cleaned_parts.append(seg)
+            continue
+        cur = seg
+        for _ in range(3):
+            nxt = cur
+            # Strong terminal marks (？/！) swallow trailing redundant clause/period marks
+            nxt = re.sub(r"([？！])[ \t]*[；，。、：;,.:]+", r"\1", nxt)
+            nxt = re.sub(r"([?!])[ \t]*[；，。、;]+", r"\1", nxt)
+            # Period 。 swallows trailing redundant commas/semicolons/duplicate periods
+            nxt = re.sub(r"。[ \t]*[，；。、,;]+", "。", nxt)
+            # Weak clause marks immediately before terminal marks collapse into the terminal mark
+            nxt = re.sub(r"[，；、][ \t]*([。？！])", r"\1", nxt)
+            # Duplicate weak CJK punctuation collapses cleanly
+            nxt = re.sub(r"，[ \t]*[，；、]+", "，", nxt)
+            nxt = re.sub(r"；[ \t]*[；，、]+", "；", nxt)
+            nxt = re.sub(r"、[ \t]*[、，；]+", "、", nxt)
+            nxt = re.sub(r"：[ \t]*[：，；。]+", "：", nxt)
+            nxt = re.sub(r"？{2,}", "？", nxt)
+            nxt = re.sub(r"！{2,}", "！", nxt)
+            if nxt == cur:
+                break
+            cur = nxt
+        cleaned_parts.append(cur)
+
+    out = "".join(cleaned_parts)
+    if strip_trailing_weak:
+        out = out.rstrip(" ，,；;、：:")
+    return out
+
+
+def is_raw_filename_caption(caption: str | None) -> bool:
+    """Return True when ``caption`` is a raw filename, path, URL, or camera stem rather than editorial copy."""
+    raw = (caption or "").strip()
+    if not raw:
+        return True
+    if raw.lower().startswith(("http://", "https://", "file://", "data:")):
+        return True
+    if re.match(r"^[A-Za-z]:[/\\]", raw):
+        return True
+    if _RAW_FILENAME_EXT_RE.search(raw):
+        return True
+    if _AUTO_CAMERA_STEM_RE.match(raw):
+        return True
+    return False
+
+
+def normalize_editorial_caption(caption: str | None) -> str:
+    """Return a clean human editorial caption, or ``""`` if ``caption`` looks like a raw filename/path."""
+    raw = (caption or "").strip()
+    if not raw or is_raw_filename_caption(raw):
+        return ""
+    return clean_cjk_punctuation(raw, strip_trailing_weak=True).strip()
+
+
+def normalize_editorial_hook(text: str | None, max_len: int | None = None) -> str:
+    """Normalize core thesis / subtitle hooks to clean terminal punctuation without mid-word truncation."""
+    raw = clean_cjk_punctuation((text or "").strip())
+    if not raw:
+        return ""
+    # Strip ugly leading ellipsis fragments (e.g. "...把今天想")
+    s = re.sub(r"^(?:\.{2,}|…+)\s*", "", raw).strip()
+    s = re.sub(r"\.{3,}", "…", s)
+    if not s:
+        return ""
+
+    is_cjk = bool(re.search(r"[\u4e00-\u9fff]", s))
+
+    if max_len is not None and max_len > 4 and len(s) > max_len:
+        window = s[:max_len]
+        min_pos = max(4, int(max_len * 0.52))
+        best_terminal = -1
+        for sep in ("。", "！", "？", ". ", "! ", "? "):
+            pos = window.rfind(sep)
+            if pos >= min_pos:
+                best_terminal = max(best_terminal, pos + len(sep.rstrip()))
+        if best_terminal > 0:
+            s = window[:best_terminal].strip()
+        else:
+            best_clause = -1
+            for sep in ("；", "，", "、", "：", "; ", ", ", " "):
+                pos = window.rfind(sep)
+                if pos >= min_pos:
+                    best_clause = max(best_clause, pos)
+            if best_clause > 0:
+                s = window[:best_clause].rstrip(" ，,；;、：:—-") + "…"
+            else:
+                s = window[: max_len - 1].rstrip(" ，,；;、：:—-") + "…"
+
+    # Normalize trailing weak clause punctuation (; / ； / , / ， / 、) to clean terminal punctuation
+    if re.search(r"[；;，,、：:]+$", s):
+        s = re.sub(r"[；;，,、：:]+$", "。" if is_cjk else ".", s)
+    s = re.sub(r"\.{2,}$", "…", s)
+    return clean_cjk_punctuation(s)
+
+
+def _norm_heading_match_key(text: str) -> str:
+    """Normalize a heading/title for duplicate-title detection in WeChat HTML compilation."""
+    s = _strip_all_html_tags(text or "").strip().lower()
+    s = re.sub(r"^#+\s*", "", s)
+    s = re.sub(r"[\s\W_]+", "", s, flags=re.UNICODE)
+    return s
 
 
 def resolve_cjk_font_path(bold: bool = False, mono: bool = False) -> str | None:
@@ -469,11 +597,8 @@ class VisualCardRenderer:
     # User-Supplied Image Asset Resolution & Safe Rounded Framing
     # ------------------------------------------------------------------
 
-    def resolve_user_images(
-        self,
-        ir: CanonicalContentIR,
-    ) -> tuple[MediaAsset | None, dict[int, MediaAsset]]:
-        """Resolve valid, decodable local image ``MediaAsset``s into ``(cover_asset, {sec_idx: asset})``."""
+    def resolve_valid_user_images(self, ir: CanonicalContentIR) -> list[MediaAsset]:
+        """Return all valid, decodable local image ``MediaAsset``s from ``ir.source_assets`` in order."""
         valid: list[MediaAsset] = []
         for asset in ir.source_assets:
             if asset.kind != "image" or not asset.path:
@@ -487,7 +612,14 @@ class VisualCardRenderer:
                 valid.append(asset)
             except Exception:
                 continue
+        return valid
 
+    def resolve_user_images(
+        self,
+        ir: CanonicalContentIR,
+    ) -> tuple[MediaAsset | None, dict[int, MediaAsset]]:
+        """Resolve valid, decodable local image ``MediaAsset``s into ``(cover_asset, {sec_idx: asset})``."""
+        valid = self.resolve_valid_user_images(ir)
         if not valid:
             return None, {}
 
@@ -504,14 +636,21 @@ class VisualCardRenderer:
         if cover_asset is None:
             cover_asset = valid[0]
 
+        sec_count = max(1, len(ir.sections))
         if not section_map:
-            sec_count = max(1, len(ir.sections))
             if len(valid) >= sec_count + 1:
                 for idx in range(sec_count):
                     section_map[idx] = valid[idx + 1]
+            elif len(valid) >= 2:
+                for idx in range(sec_count):
+                    section_map[idx] = valid[idx % len(valid)]
             else:
                 for idx, asset in enumerate(valid[:sec_count]):
                     section_map[idx] = asset
+        elif len(valid) >= 2:
+            for idx in range(sec_count):
+                if idx not in section_map:
+                    section_map[idx] = valid[idx % len(valid)]
 
         return cover_asset, section_map
 
@@ -555,8 +694,8 @@ class VisualCardRenderer:
         box: tuple[int, int, int, int],
         caption: str,
     ) -> None:
-        """Render a compact glassmorphism caption badge at the bottom-left of a framed photo."""
-        clean_cap = (caption or "").strip()
+        """Render a compact glassmorphism caption badge only for genuine editorial captions (never raw filenames)."""
+        clean_cap = normalize_editorial_caption(caption)
         if not clean_cap:
             return
         x0, _y0, x1, y1 = box
@@ -671,6 +810,35 @@ class VisualCardRenderer:
 
         return assets
 
+    def _draw_slide_progress_pills(
+        self,
+        draw: ImageDraw.ImageDraw,
+        *,
+        x0: int,
+        x1: int,
+        y: int,
+        current_card: int,
+        total_cards: int,
+        active_fill: str,
+        inactive_fill: str,
+        pill_h: int = 10,
+    ) -> None:
+        """Draw crisp discrete magazine slide progress pills across ``[x0, x1]``."""
+        count = max(1, total_cards)
+        gap = 12 if count <= 6 else 8
+        avail_w = max(60, x1 - x0 - gap * (count - 1))
+        seg_w = max(18, avail_w // count)
+        cur_x = x0
+        for idx in range(1, count + 1):
+            end_x = x1 if idx == count else (cur_x + seg_w)
+            is_done_or_active = idx <= current_card
+            draw.rounded_rectangle(
+                (cur_x, y, end_x, y + pill_h),
+                radius=pill_h // 2,
+                fill=active_fill if is_done_or_active else inactive_fill,
+            )
+            cur_x = end_x + gap
+
     def _draw_xhs_cover_card(
         self,
         ir: CanonicalContentIR,
@@ -683,128 +851,202 @@ class VisualCardRenderer:
         img = Image.new("RGB", (w, h), palette["bg"])
         draw = ImageDraw.Draw(img)
 
-        draw.ellipse((740, -140, 1240, 360), fill=palette["accent_soft"])
+        clean_title = clean_cjk_punctuation(ir.title, strip_trailing_weak=True) or "精选知识图卡"
+        clean_thesis = normalize_editorial_hook(ir.core_thesis or clean_title)
+
+        # Ambient magazine aura + tactile layered card sheet with soft shadow offset
+        draw.ellipse((720, -140, 1220, 360), fill=palette["accent_soft"])
         draw.ellipse((-180, 1080, 300, 1560), fill=palette["callout_bg"])
-        draw.rounded_rectangle((48, 48, w - 48, h - 48), radius=36, outline=palette["border"], width=3)
-        draw.rectangle((96, 112, 226, 122), fill=palette["accent"])
+        draw.rounded_rectangle((46, 52, w - 34, h - 34), radius=40, fill=palette["border"])
+        draw.rounded_rectangle(
+            (40, 42, w - 40, h - 42),
+            radius=40,
+            fill=palette["card_bg"],
+            outline=palette["border"],
+            width=3,
+        )
 
-        # Top category pill + page indicator (clamped so long tag #1 never collides with page counter)
-        font_pill = self.get_font(28, bold=True)
-        font_meta = self.get_font(26, bold=False)
+        margin_x = 96
+        content_w = w - margin_x * 2
+
+        # Top editorial masthead bar + page counter pill
+        draw.rounded_rectangle((margin_x, 96, margin_x + 116, 106), radius=5, fill=palette["accent"])
+        draw.line((margin_x + 132, 101, w - margin_x, 101), fill=palette["border"], width=2)
+
+        font_pill = self.get_font(27, bold=True)
+        font_meta = self.get_font(25, bold=False)
         page_label = f"01 / {total_cards:02d}"
-        page_w = measure_text_width(draw, page_label, font_pill)
-        draw.text((w - 96 - page_w, 168), page_label, fill=palette["muted"], font=font_pill)
+        page_text_w = int(measure_text_width(draw, page_label, font_pill))
+        page_pill_w = page_text_w + 44
+        page_pill_x0 = w - margin_x - page_pill_w
+        draw.rounded_rectangle(
+            (page_pill_x0, 138, w - margin_x, 194),
+            radius=28,
+            fill=palette["callout_bg"],
+            outline=palette["border"],
+            width=2,
+        )
+        draw.text((page_pill_x0 + 22, 149), page_label, fill=palette["ink"], font=font_pill)
 
-        raw_primary_tag = f"# {ir.tags[0]}" if ir.tags else "# 深度精选"
-        max_pill_text_w = max(180, int(w - 96 - page_w - 36 - 96 - 56))
+        raw_primary_tag = clean_cjk_punctuation(
+            f"#{ir.tags[0]}" if ir.tags else "#深度精选",
+            strip_trailing_weak=True,
+        )
+        max_pill_text_w = max(180, int(page_pill_x0 - 24 - margin_x - 52))
         primary_tag = _truncate_line_to_width(draw, raw_primary_tag, font_pill, max_width=max_pill_text_w)
-        pill_w = int(measure_text_width(draw, primary_tag, font_pill)) + 56
-        draw.rounded_rectangle((96, 156, 96 + pill_w, 216), radius=30, fill=palette["accent"])
-        draw.text((96 + 28, 168), primary_tag, fill=palette.get("accent_ink", "#FFFFFF"), font=font_pill)
+        pill_w = int(measure_text_width(draw, primary_tag, font_pill)) + 52
+        draw.rounded_rectangle((margin_x, 138, margin_x + pill_w, 194), radius=28, fill=palette["accent"])
+        draw.text((margin_x + 26, 149), primary_tag, fill=palette.get("accent_ink", "#FFFFFF"), font=font_pill)
 
         hero_img = self.load_and_frame_user_image(
             user_asset,
-            target_size=(w - 192, 368),
+            target_size=(content_w, 356),
             radius=26,
-            matte_hex=palette["card_bg"],
+            matte_hex=palette["callout_bg"],
         )
         used_photo = hero_img is not None
 
         if used_photo and hero_img is not None:
-            title_font_size = 64 if len(ir.title) <= 22 else 52
+            title_font_size = 62 if len(clean_title) <= 22 else 52
             font_title = self.get_font(title_font_size, bold=True)
-            title_lines = wrap_mixed_text(draw, ir.title, font_title, max_width=w - 192, max_lines=3)
-            cursor_y = 250
-            line_step = int(title_font_size * 1.32)
-            for line in title_lines:
-                draw.text((96, cursor_y), line, fill=palette["ink"], font=font_title)
+            title_lines = wrap_mixed_text(draw, clean_title, font_title, max_width=content_w, max_lines=3)
+            cursor_y = 236
+            line_step = int(title_font_size * 1.34)
+            for l_idx, line in enumerate(title_lines):
+                if l_idx == 0:
+                    hl_w = min(content_w, int(measure_text_width(draw, line, font_title)) + 16)
+                    hl_top = cursor_y + int(title_font_size * 0.62)
+                    draw.rounded_rectangle(
+                        (margin_x - 6, hl_top, margin_x + hl_w, hl_top + 22),
+                        radius=8,
+                        fill=palette["accent_soft"],
+                    )
+                draw.text((margin_x, cursor_y), line, fill=palette["ink"], font=font_title)
                 cursor_y += line_step
 
-            cursor_y += 14
-            draw.rectangle((96, cursor_y, 200, cursor_y + 8), fill=palette["accent"])
-            draw.ellipse((216, cursor_y - 2, 228, cursor_y + 10), fill=palette["accent"])
-            hero_top = cursor_y + 34
-            img.paste(hero_img, (96, hero_top), hero_img)
+            cursor_y += 10
+            draw.rounded_rectangle((margin_x, cursor_y, margin_x + 96, cursor_y + 8), radius=4, fill=palette["accent"])
+            draw.ellipse((margin_x + 110, cursor_y - 2, margin_x + 122, cursor_y + 10), fill=palette["accent"])
+            hero_top = cursor_y + 30
             draw.rounded_rectangle(
-                (96, hero_top, w - 96, hero_top + 368),
+                (margin_x + 6, hero_top + 8, w - margin_x + 6, hero_top + 364),
+                radius=26,
+                fill=palette["border"],
+            )
+            img.paste(hero_img, (margin_x, hero_top), hero_img)
+            draw.rounded_rectangle(
+                (margin_x, hero_top, w - margin_x, hero_top + 356),
                 radius=26,
                 outline=palette["border"],
                 width=3,
             )
             if user_asset and user_asset.caption:
-                self.draw_image_caption_pill(img, (96, hero_top, w - 96, hero_top + 368), user_asset.caption)
+                self.draw_image_caption_pill(
+                    img,
+                    (margin_x, hero_top, w - margin_x, hero_top + 356),
+                    clean_cjk_punctuation(user_asset.caption),
+                )
                 draw = ImageDraw.Draw(img)
-            box_top = hero_top + 394
+            box_top = hero_top + 384
         else:
-            title_font_size = 74 if len(ir.title) <= 22 else (64 if len(ir.title) <= 36 else 56)
+            title_font_size = 72 if len(clean_title) <= 22 else (62 if len(clean_title) <= 36 else 54)
             font_title = self.get_font(title_font_size, bold=True)
-            title_lines = wrap_mixed_text(draw, ir.title, font_title, max_width=w - 192, max_lines=4)
-            cursor_y = 285
-            line_step = int(title_font_size * 1.36)
-            for line in title_lines:
-                draw.text((96, cursor_y), line, fill=palette["ink"], font=font_title)
+            title_lines = wrap_mixed_text(draw, clean_title, font_title, max_width=content_w, max_lines=4)
+            cursor_y = 268
+            line_step = int(title_font_size * 1.38)
+            for l_idx, line in enumerate(title_lines):
+                if l_idx in (0, len(title_lines) - 1) and (l_idx == 0 or len(title_lines) >= 3):
+                    hl_w = min(content_w, int(measure_text_width(draw, line, font_title)) + 16)
+                    hl_top = cursor_y + int(title_font_size * 0.64)
+                    draw.rounded_rectangle(
+                        (margin_x - 6, hl_top, margin_x + hl_w, hl_top + 24),
+                        radius=9,
+                        fill=palette["accent_soft"],
+                    )
+                draw.text((margin_x, cursor_y), line, fill=palette["ink"], font=font_title)
                 cursor_y += line_step
 
-            cursor_y += 28
-            draw.rectangle((96, cursor_y, 200, cursor_y + 8), fill=palette["accent"])
-            draw.ellipse((216, cursor_y - 2, 228, cursor_y + 10), fill=palette["accent"])
-            box_top = max(cursor_y + 56, 700)
+            cursor_y += 24
+            draw.rounded_rectangle((margin_x, cursor_y, margin_x + 108, cursor_y + 8), radius=4, fill=palette["accent"])
+            draw.ellipse((margin_x + 124, cursor_y - 2, margin_x + 136, cursor_y + 10), fill=palette["accent"])
+            box_top = max(cursor_y + 52, 690)
 
-        # Thesis Callout Box (dynamically bounded so lines never clip without ellipsis)
-        thesis_text = ir.core_thesis or ir.title
-        font_callout_label = self.get_font(25 if used_photo else 26, bold=True)
-        thesis_font_size = 32 if used_photo else 36
+        # Editorial Highlighter Callout Box
+        font_callout_label = self.get_font(24 if used_photo else 25, bold=True)
+        thesis_font_size = 32 if used_photo else 35
         thesis_step = 46 if used_photo else 52
         font_thesis = self.get_font(thesis_font_size, bold=False)
 
-        avail_h = max(140, 1192 - box_top)
-        max_thesis_lines = max(2, min(5, (avail_h - 98) // thesis_step))
-        thesis_lines = wrap_mixed_text(draw, thesis_text, font_thesis, max_width=w - 280, max_lines=max_thesis_lines)
-        box_height = 94 + len(thesis_lines) * thesis_step + 26
-        box_bottom = min(box_top + box_height, 1196)
+        avail_h = max(140, 1180 - box_top)
+        max_thesis_lines = max(2, min(5, (avail_h - 102) // thesis_step))
+        thesis_lines = wrap_mixed_text(draw, clean_thesis, font_thesis, max_width=w - 284, max_lines=max_thesis_lines)
+        box_height = 96 + len(thesis_lines) * thesis_step + 28
+        box_bottom = min(box_top + box_height, 1184)
 
         draw.rounded_rectangle(
-            (96, box_top, w - 96, box_bottom),
-            radius=26,
+            (margin_x, box_top, w - margin_x, box_bottom),
+            radius=28,
             fill=palette["callout_bg"],
             outline=palette["border"],
             width=2,
         )
-        draw.rounded_rectangle((96, box_top, 112, box_bottom), radius=8, fill=palette["accent"])
-        draw.text((140, box_top + 26), "CORE INSIGHT · 核心洞察", fill=palette["accent"], font=font_callout_label)
+        draw.rounded_rectangle((margin_x, box_top + 18, margin_x + 12, box_bottom - 18), radius=6, fill=palette["accent"])
 
-        ty = box_top + 78
+        # Highlighter badge inside callout box
+        lbl_text = "CORE INSIGHT · 核心洞察"
+        lbl_w = int(measure_text_width(draw, lbl_text, font_callout_label)) + 32
+        draw.rounded_rectangle(
+            (margin_x + 36, box_top + 22, margin_x + 36 + lbl_w, box_top + 64),
+            radius=12,
+            fill=palette["accent_soft"],
+        )
+        draw.text((margin_x + 52, box_top + 27), lbl_text, fill=palette["accent"], font=font_callout_label)
+
+        ty = box_top + 80
         for tline in thesis_lines:
             if ty + thesis_font_size > box_bottom - 14:
                 break
-            draw.text((140, ty), tline, fill=palette["ink"], font=font_thesis)
+            draw.text((margin_x + 40, ty), tline, fill=palette["ink"], font=font_thesis)
             ty += thesis_step
 
-        # Tag chips row above footer
-        chip_y = 1228
-        chip_x = 96
-        font_chip = self.get_font(24, bold=False)
+        # Tag chips row
+        chip_y = 1212
+        chip_x = margin_x
+        font_chip = self.get_font(23, bold=False)
         for tag in ir.tags[:4]:
-            label = _truncate_line_to_width(draw, f"#{tag}", font_chip, max_width=340)
+            clean_tag = clean_cjk_punctuation(tag, strip_trailing_weak=True)
+            if not clean_tag:
+                continue
+            label = _truncate_line_to_width(draw, f"#{clean_tag}", font_chip, max_width=320)
             cw = int(measure_text_width(draw, label, font_chip)) + 36
-            if chip_x + cw > w - 96:
+            if chip_x + cw > w - margin_x:
                 break
             draw.rounded_rectangle(
-                (chip_x, chip_y, chip_x + cw, chip_y + 46),
-                radius=23,
-                fill=palette["card_bg"],
+                (chip_x, chip_y, chip_x + cw, chip_y + 44),
+                radius=22,
+                fill=palette["bg"],
                 outline=palette["border"],
                 width=2,
             )
-            draw.text((chip_x + 18, chip_y + 9), label, fill=palette["muted"], font=font_chip)
-            chip_x += cw + 16
+            draw.text((chip_x + 18, chip_y + 8), label, fill=palette["muted"], font=font_chip)
+            chip_x += cw + 14
 
-        # Footer & swipe cue
-        draw.line((96, 1310, w - 96, 1310), fill=palette["border"], width=2)
-        draw.text((96, 1334), "CONTENT SPACE · 跨模态知识图卡", fill=palette["muted"], font=font_meta)
+        # Segmented progress pills + swipe cue footer
+        self._draw_slide_progress_pills(
+            draw,
+            x0=margin_x,
+            x1=w - margin_x,
+            y=1286,
+            current_card=1,
+            total_cards=total_cards,
+            active_fill=palette["accent"],
+            inactive_fill=palette["border"],
+            pill_h=10,
+        )
+        draw.text((margin_x, 1320), "CONTENT SPACE · 跨模态知识图卡", fill=palette["muted"], font=font_meta)
         swipe_text = f"左滑看 {total_cards - 1} 张核心拆解 →"
         sw = measure_text_width(draw, swipe_text, font_pill)
-        draw.text((w - 96 - sw, 1332), swipe_text, fill=palette["accent"], font=font_pill)
+        draw.text((w - margin_x - sw, 1318), swipe_text, fill=palette["accent"], font=font_pill)
 
         img.save(output_file, format="PNG")
         return img, used_photo
@@ -824,79 +1066,128 @@ class VisualCardRenderer:
         img = Image.new("RGB", (w, h), palette["bg"])
         draw = ImageDraw.Draw(img)
 
-        draw.rounded_rectangle((44, 44, w - 44, h - 44), radius=34, fill=palette["bg"], outline=palette["border"], width=2)
+        clean_doc_title = clean_cjk_punctuation(ir.title, strip_trailing_weak=True)
+        clean_heading = clean_cjk_punctuation(section.heading, strip_trailing_weak=True) or f"核心章节 {section_num}"
+
+        # Layered magazine card frame
+        draw.rounded_rectangle((46, 52, w - 34, h - 34), radius=38, fill=palette["border"])
+        draw.rounded_rectangle(
+            (40, 42, w - 40, h - 42),
+            radius=38,
+            fill=palette["bg"],
+            outline=palette["border"],
+            width=3,
+        )
+
+        margin_x = 92
+        content_w = w - margin_x * 2
 
         font_meta = self.get_font(24, bold=False)
-        font_badge = self.get_font(26, bold=True)
-        short_doc = ir.title if len(ir.title) <= 22 else ir.title[:21] + "…"
-        draw.text((88, 86), short_doc, fill=palette["muted"], font=font_meta)
+        font_badge = self.get_font(25, bold=True)
+        short_doc = clean_doc_title if len(clean_doc_title) <= 22 else clean_doc_title[:21] + "…"
+        draw.text((margin_x, 88), short_doc, fill=palette["muted"], font=font_meta)
+
         pg_text = f"{card_num:02d} / {total_cards:02d}"
-        pg_w = measure_text_width(draw, pg_text, font_badge)
-        draw.text((w - 88 - pg_w, 84), pg_text, fill=palette["accent"], font=font_badge)
-        draw.line((88, 134, w - 88, 134), fill=palette["border"], width=2)
+        pg_w = int(measure_text_width(draw, pg_text, font_badge))
+        pg_pill_w = pg_w + 38
+        draw.rounded_rectangle(
+            (w - margin_x - pg_pill_w, 78, w - margin_x, 124),
+            radius=23,
+            fill=palette["card_bg"],
+            outline=palette["border"],
+            width=2,
+        )
+        draw.text((w - margin_x - pg_pill_w + 19, 85), pg_text, fill=palette["accent"], font=font_badge)
+        draw.line((margin_x, 142, w - margin_x, 142), fill=palette["border"], width=2)
 
         part_label = f"PART {section_num:02d}"
         pw = int(measure_text_width(draw, part_label, font_badge)) + 44
-        draw.rounded_rectangle((88, 168, 88 + pw, 220), radius=14, fill=palette["accent"])
-        draw.text((88 + 22, 179), part_label, fill=palette.get("accent_ink", "#FFFFFF"), font=font_badge)
+        draw.rounded_rectangle((margin_x, 172, margin_x + pw, 222), radius=14, fill=palette["accent"])
+        draw.text((margin_x + 22, 182), part_label, fill=palette.get("accent_ink", "#FFFFFF"), font=font_badge)
 
-        font_heading = self.get_font(50, bold=True)
-        heading_lines = wrap_mixed_text(draw, section.heading, font_heading, max_width=w - 176, max_lines=2)
+        font_heading = self.get_font(48, bold=True)
+        heading_lines = wrap_mixed_text(draw, clean_heading, font_heading, max_width=content_w, max_lines=2)
         cursor_y = 248
-        for hline in heading_lines:
-            draw.text((88, cursor_y), hline, fill=palette["ink"], font=font_heading)
+        for h_idx, hline in enumerate(heading_lines):
+            if h_idx == 0:
+                hl_w = min(content_w, int(measure_text_width(draw, hline, font_heading)) + 14)
+                hl_top = cursor_y + 34
+                draw.rounded_rectangle(
+                    (margin_x - 4, hl_top, margin_x + hl_w, hl_top + 18),
+                    radius=7,
+                    fill=palette["accent_soft"],
+                )
+            draw.text((margin_x, cursor_y), hline, fill=palette["ink"], font=font_heading)
             cursor_y += 66
 
         cursor_y += 18
 
         sec_photo = self.load_and_frame_user_image(
             user_asset,
-            target_size=(w - 176, 276),
+            target_size=(content_w, 272),
             radius=22,
             matte_hex=palette["card_bg"],
         )
         used_photo = sec_photo is not None
         if used_photo and sec_photo is not None:
-            img.paste(sec_photo, (88, cursor_y), sec_photo)
+            img.paste(sec_photo, (margin_x, cursor_y), sec_photo)
             draw.rounded_rectangle(
-                (88, cursor_y, w - 88, cursor_y + 276),
+                (margin_x, cursor_y, w - margin_x, cursor_y + 272),
                 radius=22,
                 outline=palette["border"],
                 width=2,
             )
             if user_asset and user_asset.caption:
-                self.draw_image_caption_pill(img, (88, cursor_y, w - 88, cursor_y + 276), user_asset.caption)
+                self.draw_image_caption_pill(
+                    img,
+                    (margin_x, cursor_y, w - margin_x, cursor_y + 272),
+                    clean_cjk_punctuation(user_asset.caption),
+                )
                 draw = ImageDraw.Draw(img)
-            cursor_y += 300
+            cursor_y += 296
 
-        points = section.key_points[:4] if section.key_points else [section.narration_text or section.heading]
+        raw_points = section.key_points[:4] if section.key_points else [section.narration_text or clean_heading]
+        points = [clean_cjk_punctuation(pt) for pt in raw_points if clean_cjk_punctuation(pt)]
+        if not points:
+            points = [clean_heading]
         has_code = bool(section.code_snippet)
         max_points = (2 if used_photo else 3) if has_code else (3 if used_photo else 4)
         points = points[:max_points]
 
-        font_num = self.get_font(28, bold=True)
-        font_point = self.get_font(32 if used_photo else 33, bold=False)
+        font_num = self.get_font(27, bold=True)
+        font_point = self.get_font(31 if used_photo else 33, bold=False)
 
         for p_idx, point in enumerate(points, start=1):
             p_lines = wrap_mixed_text(
                 draw,
                 point,
                 font_point,
-                max_width=w - 300,
+                max_width=w - 312,
                 max_lines=2 if used_photo else 3,
             )
-            card_h = max(112, 46 + len(p_lines) * 45)
-            if cursor_y + card_h > (990 if has_code else 1236):
+            card_h = max(114, 48 + len(p_lines) * 46)
+            if cursor_y + card_h > (984 if has_code else 1224):
                 break
 
+            # Subtle card drop-shadow + crisp editorial card box
             draw.rounded_rectangle(
-                (88, cursor_y, w - 88, cursor_y + card_h),
+                (margin_x + 4, cursor_y + 5, w - margin_x + 4, cursor_y + card_h + 5),
+                radius=22,
+                fill=palette["border"],
+            )
+            draw.rounded_rectangle(
+                (margin_x, cursor_y, w - margin_x, cursor_y + card_h),
                 radius=22,
                 fill=palette["card_bg"],
                 outline=palette["border"],
                 width=2,
             )
-            badge_cx = 122
+            draw.rounded_rectangle(
+                (margin_x, cursor_y + 20, margin_x + 8, cursor_y + card_h - 20),
+                radius=4,
+                fill=palette["accent"],
+            )
+            badge_cx = margin_x + 30
             badge_cy = cursor_y + 28
             draw.rounded_rectangle(
                 (badge_cx, badge_cy, badge_cx + 56, badge_cy + 56),
@@ -909,75 +1200,96 @@ class VisualCardRenderer:
 
             py = cursor_y + 24
             for pline in p_lines:
-                draw.text((204, py), pline, fill=palette["ink"], font=font_point)
-                py += 45
+                draw.text((margin_x + 112, py), pline, fill=palette["ink"], font=font_point)
+                py += 46
 
             cursor_y += card_h + 20
 
-        # Optional sleek macOS dark code snippet preview box (pixel-clamped against CJK overflow)
-        if has_code and section.code_snippet and cursor_y < 1140:
-            code_top = cursor_y + 12
+        # Optional sleek macOS dark code snippet preview box
+        if has_code and section.code_snippet and cursor_y < 1130:
+            code_top = cursor_y + 10
             raw_code_lines = [ln for ln in section.code_snippet.splitlines() if ln.strip()][:12]
-            desired_code_h = max(210, 84 + len(raw_code_lines) * 38 + 24)
-            code_bottom = min(1272, code_top + desired_code_h)
+            desired_code_h = max(206, 84 + len(raw_code_lines) * 38 + 24)
+            code_bottom = min(1258, code_top + desired_code_h)
             if code_bottom - code_top >= 150:
                 draw.rounded_rectangle(
-                    (88, code_top, w - 88, code_bottom),
+                    (margin_x, code_top, w - margin_x, code_bottom),
                     radius=22,
                     fill=palette["code_bg"],
                 )
                 dot_y = code_top + 22
                 for dx, color in enumerate(("#FF5F56", "#FFBD2E", "#27C93F")):
-                    cx = 122 + dx * 26
+                    cx = margin_x + 32 + dx * 26
                     draw.ellipse((cx, dot_y, cx + 14, dot_y + 14), fill=color)
 
                 font_code_label = self.get_font(20, mono=True)
-                draw.text((w - 250, code_top + 17), "CODE SNIPPET", fill="#8992A8", font=font_code_label)
+                draw.text((w - 254, code_top + 17), "CODE SNIPPET", fill="#8992A8", font=font_code_label)
 
                 font_code = self.get_font(24, mono=True)
-                max_code_px = w - 88 - 122 - 28
+                max_code_px = w - margin_x * 2 - 60
                 cy = code_top + 64
                 for cline in raw_code_lines:
                     if cy + 36 > code_bottom - 20:
                         break
                     trimmed = _truncate_line_to_width(draw, cline, font_code, max_width=max_code_px)
-                    draw.text((122, cy), trimmed, fill=palette["code_fg"], font=font_code)
+                    draw.text((margin_x + 32, cy), trimmed, fill=palette["code_fg"], font=font_code)
                     cy += 38
-        elif cursor_y < 1060 and section.narration_text:
-            note_top = max(cursor_y + 16, 1020)
-            font_note_lbl = self.get_font(24, bold=True)
+        elif cursor_y < 1052 and section.narration_text:
+            clean_note = clean_cjk_punctuation(section.narration_text)
+            note_top = max(cursor_y + 16, 1014)
+            font_note_lbl = self.get_font(23, bold=True)
             font_note = self.get_font(28, bold=False)
-            n_lines = wrap_mixed_text(draw, section.narration_text, font_note, max_width=w - 260, max_lines=3)
-            note_bottom = min(1272, note_top + 76 + len(n_lines) * 42 + 24)
+            n_lines = wrap_mixed_text(draw, clean_note, font_note, max_width=w - 268, max_lines=3)
+            note_bottom = min(1258, note_top + 78 + len(n_lines) * 42 + 24)
             if note_bottom - note_top >= 130:
                 draw.rounded_rectangle(
-                    (88, note_top, w - 88, note_bottom),
-                    radius=20,
+                    (margin_x, note_top, w - margin_x, note_bottom),
+                    radius=22,
                     fill=palette["callout_bg"],
                     outline=palette["border"],
                     width=2,
                 )
-                draw.text((122, note_top + 22), "KEY TAKEAWAY · 本节小结", fill=palette["accent"], font=font_note_lbl)
-                ny = note_top + 66
+                draw.rounded_rectangle(
+                    (margin_x, note_top + 16, margin_x + 10, note_bottom - 16),
+                    radius=5,
+                    fill=palette["accent"],
+                )
+                lbl_note = "KEY TAKEAWAY · 本节小结"
+                ln_w = int(measure_text_width(draw, lbl_note, font_note_lbl)) + 28
+                draw.rounded_rectangle(
+                    (margin_x + 28, note_top + 18, margin_x + 28 + ln_w, note_top + 56),
+                    radius=10,
+                    fill=palette["accent_soft"],
+                )
+                draw.text((margin_x + 42, note_top + 22), lbl_note, fill=palette["accent"], font=font_note_lbl)
+                ny = note_top + 68
                 for nl in n_lines:
                     if ny + 38 > note_bottom - 14:
                         break
-                    draw.text((122, ny), nl, fill=palette["ink"], font=font_note)
+                    draw.text((margin_x + 32, ny), nl, fill=palette["ink"], font=font_note)
                     ny += 42
 
-        bar_y = 1326
-        draw.rounded_rectangle((88, bar_y, w - 88, bar_y + 10), radius=5, fill=palette["border"])
-        progress_w = int((w - 176) * (card_num / total_cards))
-        draw.rounded_rectangle((88, bar_y, 88 + max(24, progress_w), bar_y + 10), radius=5, fill=palette["accent"])
+        # Discrete segmented slide progress pills
+        self._draw_slide_progress_pills(
+            draw,
+            x0=margin_x,
+            x1=w - margin_x,
+            y=1292,
+            current_card=card_num,
+            total_cards=total_cards,
+            active_fill=palette["accent"],
+            inactive_fill=palette["border"],
+            pill_h=10,
+        )
 
         footer_hint = "觉得有启发欢迎收藏 · 持续更新深度干货" if card_num == total_cards else "继续左滑查看下一章节 →"
-        draw.text((88, 1352), footer_hint, fill=palette["muted"], font=font_meta)
+        draw.text((margin_x, 1326), footer_hint, fill=palette["muted"], font=font_meta)
 
         img.save(output_file, format="PNG")
         return img, used_photo
 
     # ------------------------------------------------------------------
-    # 2. Platform-Ratio Cover Generator (16:9, 2.35:1, 1:1, 3:4)
+    # 2. Art-Directed Platform-Ratio Cover Generator (16:9, 2.35:1, 1:1, 3:4)
     # ------------------------------------------------------------------
 
     def render_platform_cover(
@@ -986,137 +1298,95 @@ class VisualCardRenderer:
         platform: PlatformId,
         output_dir: Path | str,
     ) -> MediaAsset:
-        """Render platform-ratio cover PNG with optional user photo blending and ``preview_data_url``."""
+        """Render an ecosystem-distinct art-directed cover PNG with ``preview_data_url``."""
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         w, h = _PLATFORM_DIMENSIONS.get(platform, (1280, 720))
-        bg_hex, accent_hex, badge_label = _PLATFORM_ACCENTS.get(
-            platform, ("#141821", "#38BDF8", platform.value.upper())
-        )
-        is_light = bg_hex.upper() in {"#FAF6F0", "#F5F8FC", "#FFFFFF"}
-        ink = "#181A1F" if is_light else "#F8FAFC"
-        muted = "#5E6673" if is_light else "#94A3B8"
-        panel_fill = "#EFE8DC" if bg_hex.upper() == "#FAF6F0" else ("#E6EEF8" if is_light else "#1E2536")
-
-        img = Image.new("RGB", (w, h), bg_hex)
-        draw = ImageDraw.Draw(img)
-
-        draw.ellipse((int(w * 0.72), -int(h * 0.28), int(w * 1.12), int(h * 0.55)), fill=panel_fill)
-        draw.rectangle((0, 0, 14, h), fill=accent_hex)
-
-        pad_x = int(w * 0.075)
-        pad_y = int(h * 0.11)
-
-        if platform == PlatformId.XIAOYUZHOU:
-            draw.ellipse((w - 380, h - 380, w + 80, h + 80), outline=accent_hex, width=4)
-            draw.ellipse((w - 320, h - 320, w + 20, h + 20), outline=panel_fill, width=3)
-
-        # Resolve optional user cover photo for split/album layout
+        clean_title = clean_cjk_punctuation(ir.title, strip_trailing_weak=True) or "精选内容"
+        raw_thesis = ir.core_thesis or " · ".join(s.heading for s in ir.sections[:3]) or clean_title
+        clean_thesis = normalize_editorial_hook(raw_thesis)
+        clean_tags = [
+            t
+            for t in (clean_cjk_punctuation(tag, strip_trailing_weak=True) for tag in ir.tags[:4])
+            if t
+        ]
         cover_user_asset, _ = self.resolve_user_images(ir)
-        photo_box: tuple[int, int, int, int] | None = None
-        framed_photo: Image.Image | None = None
 
-        if cover_user_asset is not None:
-            if h <= 500:  # 2.35:1 WeChat MP (1175x500)
-                pw_box, ph_box = 368, 376
-                px_box, py_box = w - pad_x - pw_box, 62
-                framed_photo = self.load_and_frame_user_image(
-                    cover_user_asset, (pw_box, ph_box), radius=20, matte_hex=panel_fill
-                )
-            elif w == h:  # 1:1 Xiaoyuzhou (1080x1080)
-                pw_box, ph_box = w - pad_x * 2, 384
-                px_box, py_box = pad_x, 548
-                framed_photo = self.load_and_frame_user_image(
-                    cover_user_asset, (pw_box, ph_box), radius=26, matte_hex=panel_fill
-                )
-            elif h > w:  # 3:4 Portrait (1080x1440)
-                pw_box, ph_box = w - pad_x * 2, 460
-                px_box, py_box = pad_x, 760
-                framed_photo = self.load_and_frame_user_image(
-                    cover_user_asset, (pw_box, ph_box), radius=26, matte_hex=panel_fill
-                )
-            else:  # 16:9 Landscape (1280x720)
-                pw_box, ph_box = 432, 520
-                px_box, py_box = w - pad_x - pw_box, 100
-                framed_photo = self.load_and_frame_user_image(
-                    cover_user_asset, (pw_box, ph_box), radius=24, matte_hex=panel_fill
-                )
-            if framed_photo is not None:
-                photo_box = (px_box, py_box, px_box + pw_box, py_box + ph_box)
-
-        used_photo = framed_photo is not None and photo_box is not None
-        if used_photo and framed_photo is not None and photo_box is not None:
-            img.paste(framed_photo, (photo_box[0], photo_box[1]), framed_photo)
-            rad = 20 if h <= 500 else 24
-            draw.rounded_rectangle(photo_box, radius=rad, outline=accent_hex, width=3)
-            if cover_user_asset and cover_user_asset.caption:
-                self.draw_image_caption_pill(img, photo_box, cover_user_asset.caption)
-                draw = ImageDraw.Draw(img)
-
-        text_max_w = (
-            int(w * 0.50)
-            if (used_photo and w > h)
-            else int(w * 0.84)
-        )
-
-        # Platform pill badge
-        badge_font_size = 22 if h <= 500 else 26
-        font_badge = self.get_font(badge_font_size, bold=True)
-        bw = int(measure_text_width(draw, badge_label, font_badge)) + 44
-        bh = badge_font_size + 22
-        draw.rounded_rectangle((pad_x, pad_y, pad_x + bw, pad_y + bh), radius=bh // 2, fill=accent_hex)
-        draw.text((pad_x + 22, pad_y + 9), badge_label, fill="#FFFFFF", font=font_badge)
-
-        # Main headline
-        if h <= 500:
-            title_size = 44 if (used_photo or len(ir.title) > 22) else 46
-            max_title_lines = 2
-        elif w == h:
-            title_size = 52 if used_photo else (64 if len(ir.title) <= 22 else 54)
-            max_title_lines = 3 if used_photo else 4
+        if platform in (PlatformId.BILIBILI, PlatformId.YOUTUBE):
+            img, used_photo = self._draw_cinema_video_cover(
+                w=w,
+                h=h,
+                platform=platform,
+                title=clean_title,
+                thesis=clean_thesis,
+                tags=clean_tags,
+                user_asset=cover_user_asset,
+            )
+            safe_bottom_px = max(VIDEO_PLAYER_MIN_SAFE_PX, int(round(h * VIDEO_PLAYER_SAFE_ZONE_RATIO)))
+        elif platform == PlatformId.XIAOYUZHOU:
+            img, used_photo = self._draw_podcast_album_cover(
+                w=w,
+                h=h,
+                title=clean_title,
+                thesis=clean_thesis,
+                tags=clean_tags,
+                section_count=max(1, len(ir.sections)),
+                user_asset=cover_user_asset,
+            )
+            safe_bottom_px = 0
+        elif platform == PlatformId.WECHAT_MP:
+            img, used_photo = self._draw_wechat_magazine_banner(
+                w=w,
+                h=h,
+                title=clean_title,
+                thesis=clean_thesis,
+                tags=clean_tags,
+                sections=list(ir.sections[:3]),
+                user_asset=cover_user_asset,
+            )
+            safe_bottom_px = 0
+        elif platform == PlatformId.ZHIHU:
+            img, used_photo = self._draw_zhihu_column_cover(
+                w=w,
+                h=h,
+                title=clean_title,
+                thesis=clean_thesis,
+                tags=clean_tags,
+                user_asset=cover_user_asset,
+            )
+            safe_bottom_px = 0
+        elif platform == PlatformId.CSDN:
+            img, used_photo = self._draw_csdn_developer_cover(
+                w=w,
+                h=h,
+                title=clean_title,
+                thesis=clean_thesis,
+                tags=clean_tags,
+                user_asset=cover_user_asset,
+            )
+            safe_bottom_px = 0
+        elif platform == PlatformId.X:
+            img, used_photo = self._draw_x_social_cover(
+                w=w,
+                h=h,
+                title=clean_title,
+                thesis=clean_thesis,
+                tags=clean_tags,
+                section_count=max(2, len(ir.sections) + 1),
+                user_asset=cover_user_asset,
+            )
+            safe_bottom_px = 0
         else:
-            title_size = 50 if (used_photo or len(ir.title) > 24) else 60
-            max_title_lines = 3
-
-        font_title = self.get_font(title_size, bold=True)
-        title_lines = wrap_mixed_text(
-            draw,
-            ir.title,
-            font_title,
-            max_width=text_max_w,
-            max_lines=max_title_lines,
-        )
-
-        cursor_y = pad_y + bh + (26 if h <= 500 else 38)
-        for tline in title_lines:
-            draw.text((pad_x, cursor_y), tline, fill=ink, font=font_title)
-            cursor_y += int(title_size * 1.30)
-
-        # Core thesis subtitle
-        sub_size = 23 if h <= 500 else 27
-        font_sub = self.get_font(sub_size, bold=False)
-        thesis_preview = ir.core_thesis or " · ".join(s.heading for s in ir.sections[:3])
-        sub_lines = wrap_mixed_text(
-            draw,
-            thesis_preview,
-            font_sub,
-            max_width=min(text_max_w, int(w * 0.80)),
-            max_lines=1 if (h <= 500 or (used_photo and w == h)) else 2,
-        )
-        cursor_y += 12 if h <= 500 else 20
-        sub_limit_y = photo_box[1] - 16 if (used_photo and photo_box and w <= h) else (h - pad_y - 36)
-        for sline in sub_lines:
-            if cursor_y + sub_size < sub_limit_y:
-                draw.text((pad_x, cursor_y), sline, fill=muted, font=font_sub)
-                cursor_y += int(sub_size * 1.38)
-
-        # Bottom tag bar (pixel-clamped against overflow)
-        tag_font = self.get_font(20 if h <= 500 else 22, bold=False)
-        tag_y = h - pad_y - (24 if h <= 500 else 30)
-        raw_tag_line = "  ·  ".join(f"#{t}" for t in ir.tags[:4]) or "CONTENT SPACE"
-        tag_max_w = text_max_w if (used_photo and w > h) else (w - pad_x * 2)
-        tag_line = _truncate_line_to_width(draw, raw_tag_line, tag_font, max_width=tag_max_w)
-        draw.text((pad_x, tag_y), tag_line, fill=accent_hex if not is_light else muted, font=tag_font)
+            # 3:4 Portrait lifestyle poster (Xiaohongshu)
+            cover_file = out_dir / f"{platform.value}_cover.png"
+            img, used_photo = self._draw_xhs_cover_card(
+                ir=ir,
+                output_file=cover_file,
+                palette=_THEMES["editorial_warm"],
+                total_cards=max(2, len(ir.sections) + 1),
+                user_asset=cover_user_asset,
+            )
+            safe_bottom_px = 0
 
         cover_path = out_dir / f"{platform.value}_cover.png"
         img.save(cover_path, format="PNG")
@@ -1126,20 +1396,731 @@ class VisualCardRenderer:
             if platform == PlatformId.WECHAT_MP
             else ("1:1" if platform == PlatformId.XIAOYUZHOU else ("3:4" if h > w else "16:9"))
         )
+        meta: dict[str, Any] = {
+            "platform": platform.value,
+            "aspect_ratio": aspect,
+            "art_direction": platform.value,
+            "source_image_used": used_photo,
+            "preview_data_url": encode_preview_data_url(img, max_bytes=ASSET_PREVIEW_MAX_BYTES),
+        }
+        if safe_bottom_px > 0:
+            meta["safe_zone_bottom_px"] = safe_bottom_px
+
         return MediaAsset(
             kind="image",
             path=str(cover_path),
             mime_type="image/png",
             width=w,
             height=h,
-            caption=f"{platform.value} cover ({aspect}) | {ir.title}",
-            metadata={
-                "platform": platform.value,
-                "aspect_ratio": aspect,
-                "source_image_used": used_photo,
-                "preview_data_url": encode_preview_data_url(img, max_bytes=ASSET_PREVIEW_MAX_BYTES),
-            },
+            caption=f"{platform.value} cover ({aspect}) | {clean_title}",
+            metadata=meta,
         )
+
+    def _draw_cinema_video_cover(
+        self,
+        *,
+        w: int,
+        h: int,
+        platform: PlatformId,
+        title: str,
+        thesis: str,
+        tags: list[str],
+        user_asset: MediaAsset | None,
+    ) -> tuple[Image.Image, bool]:
+        """High-impact 16:9 cinema cover for Bilibili & YouTube with strict 14% bottom player safe zone."""
+        is_bili = platform == PlatformId.BILIBILI
+        bg_rgb = (12, 16, 28, 255) if is_bili else (11, 12, 16, 255)
+        accent_hex = "#FB7299" if is_bili else "#FF2E24"
+        accent_rgb = (251, 114, 153) if is_bili else (255, 46, 36)
+        sec_rgb = (35, 173, 229) if is_bili else (245, 158, 11)
+        badge_label = "BILIBILI · 深度视频" if is_bili else "YOUTUBE · DEEP DIVE"
+
+        # Strict 14.5% (>=104px on 720p) bottom player-controls safe zone: ZERO text/tags/boxes below safe_y_max
+        safe_bottom_px = max(VIDEO_PLAYER_MIN_SAFE_PX, int(round(h * VIDEO_PLAYER_SAFE_ZONE_RATIO)))
+        safe_y_max = h - safe_bottom_px  # 616 on 720p
+
+        base = Image.new("RGBA", (w, h), bg_rgb)
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay)
+
+        if is_bili:
+            odraw.ellipse((int(w * 0.56), -160, int(w * 1.12), int(h * 0.62)), fill=(*accent_rgb, 44))
+            odraw.ellipse((-180, int(h * 0.18), int(w * 0.42), int(h * 0.92)), fill=(*sec_rgb, 28))
+            odraw.rectangle((0, 0, w, 8), fill=(*accent_rgb, 255))
+            # Cinema viewfinder L-brackets strictly inside [36..safe_y_max - 14]
+            bracket_bot = safe_y_max - 14
+            for bx, by, dx, dy in (
+                (44, 32, 26, 26),
+                (w - 44, 32, -26, 26),
+                (44, bracket_bot, 26, -26),
+                (w - 44, bracket_bot, -26, -26),
+            ):
+                odraw.line((bx, by, bx + dx, by), fill=(*accent_rgb, 140), width=3)
+                odraw.line((bx, by, bx, by + dy), fill=(*accent_rgb, 140), width=3)
+        else:
+            odraw.polygon(
+                [(int(w * 0.62), 0), (w, 0), (w, int(h * 0.78)), (int(w * 0.46), int(h * 0.78))],
+                fill=(*accent_rgb, 28),
+            )
+            odraw.ellipse((int(w * 0.72), -120, int(w * 1.16), int(h * 0.52)), fill=(*sec_rgb, 30))
+            odraw.rectangle((0, 0, 12, safe_y_max - 12), fill=(*accent_rgb, 255))
+
+        img = Image.alpha_composite(base, overlay).convert("RGB")
+        draw = ImageDraw.Draw(img)
+
+        pad_x = 76
+        top_y = 52
+
+        # Optional right-hand framed hero photo strictly above safe_y_max
+        photo_box: tuple[int, int, int, int] | None = None
+        framed_photo: Image.Image | None = None
+        if user_asset is not None:
+            pw_box = 420
+            ph_box = min(460, safe_y_max - 124)
+            px_box = w - pad_x - pw_box
+            py_box = 118
+            framed_photo = self.load_and_frame_user_image(
+                user_asset,
+                (pw_box, ph_box),
+                radius=22,
+                matte_hex="#1A2133",
+            )
+            if framed_photo is not None:
+                photo_box = (px_box, py_box, px_box + pw_box, py_box + ph_box)
+
+        used_photo = framed_photo is not None and photo_box is not None
+        if used_photo and framed_photo is not None and photo_box is not None:
+            img.paste(framed_photo, (photo_box[0], photo_box[1]), framed_photo)
+            draw.rounded_rectangle(photo_box, radius=22, outline=accent_hex, width=3)
+            if user_asset and user_asset.caption:
+                self.draw_image_caption_pill(img, photo_box, clean_cjk_punctuation(user_asset.caption))
+                draw = ImageDraw.Draw(img)
+
+        # Top header bar: Play emblem + Platform Badge + Top Tag Chips (kept in upper zone!)
+        font_badge = self.get_font(23, bold=True)
+        emblem_w = 48
+        draw.rounded_rectangle((pad_x, top_y, pad_x + emblem_w, top_y + 42), radius=12, fill=accent_hex)
+        # Vector play triangle inside emblem
+        tri_cx = pad_x + 19
+        tri_cy = top_y + 12
+        draw.polygon([(tri_cx, tri_cy), (tri_cx, tri_cy + 18), (tri_cx + 15, tri_cy + 9)], fill="#FFFFFF")
+
+        bw = int(measure_text_width(draw, badge_label, font_badge)) + 36
+        bx0 = pad_x + emblem_w + 12
+        draw.rounded_rectangle(
+            (bx0, top_y, bx0 + bw, top_y + 42),
+            radius=21,
+            fill="#1A2234" if is_bili else "#1B1D24",
+            outline=accent_hex,
+            width=2,
+        )
+        draw.text((bx0 + 18, top_y + 7), badge_label, fill="#FFFFFF", font=font_badge)
+
+        # Top-right tag pills (safe from bottom player controls)
+        font_tag = self.get_font(20, bold=False)
+        tag_cursor_x = bx0 + bw + 18
+        for tag in tags[:3]:
+            t_lbl = _truncate_line_to_width(draw, f"#{tag}", font_tag, max_width=210)
+            tw = int(measure_text_width(draw, t_lbl, font_tag)) + 28
+            if tag_cursor_x + tw > w - pad_x:
+                break
+            draw.rounded_rectangle(
+                (tag_cursor_x, top_y + 3, tag_cursor_x + tw, top_y + 39),
+                radius=18,
+                fill="#151C2C" if is_bili else "#181A20",
+                outline="#2D384F" if is_bili else "#2C303A",
+                width=1,
+            )
+            draw.text((tag_cursor_x + 14, top_y + 8), t_lbl, fill="#CBD5E1", font=font_tag)
+            tag_cursor_x += tw + 10
+
+        text_max_w = (w - pad_x * 2 - 456) if used_photo else (w - pad_x * 2 - 40)
+
+        # High-impact cinema headline
+        title_size = 52 if (used_photo or len(title) > 22) else 64
+        font_title = self.get_font(title_size, bold=True)
+        title_lines = wrap_mixed_text(draw, title, font_title, max_width=text_max_w, max_lines=3)
+
+        cursor_y = 132
+        line_step = int(title_size * 1.28)
+        for idx, tline in enumerate(title_lines):
+            if idx == 0:
+                hl_w = min(text_max_w, int(measure_text_width(draw, tline, font_title)) + 20)
+                hl_y = cursor_y + int(title_size * 0.68)
+                draw.rounded_rectangle(
+                    (pad_x - 4, hl_y, pad_x + hl_w, hl_y + 16),
+                    radius=6,
+                    fill="#5C243B" if is_bili else "#5B1917",
+                )
+            draw.text((pad_x, cursor_y), tline, fill="#F8FAFC", font=font_title)
+            cursor_y += line_step
+
+        cursor_y += 14
+        draw.rounded_rectangle((pad_x, cursor_y, pad_x + 104, cursor_y + 7), radius=3, fill=accent_hex)
+        sec_hex = "#23ADE5" if is_bili else "#F59E0B"
+        draw.rounded_rectangle((pad_x + 114, cursor_y, pad_x + 146, cursor_y + 7), radius=3, fill=sec_hex)
+        cursor_y += 26
+
+        # Structured cinema callout strip strictly bounded above safe_y_max (<= 606)
+        font_sub = self.get_font(25 if used_photo else 27, bold=False)
+        avail_sub_h = (safe_y_max - 16) - cursor_y
+        if avail_sub_h >= 72:
+            max_sub_lines = 2 if avail_sub_h >= 118 else 1
+            sub_lines = wrap_mixed_text(
+                draw,
+                thesis,
+                font_sub,
+                max_width=text_max_w - 44,
+                max_lines=max_sub_lines,
+            )
+            if sub_lines:
+                strip_h = min(avail_sub_h, 30 + len(sub_lines) * 38)
+                strip_bot = min(safe_y_max - 12, cursor_y + strip_h)
+                draw.rounded_rectangle(
+                    (pad_x, cursor_y, pad_x + text_max_w, strip_bot),
+                    radius=16,
+                    fill="#141B2B" if is_bili else "#16181F",
+                    outline="#27324A" if is_bili else "#2A2E39",
+                    width=2,
+                )
+                draw.rounded_rectangle(
+                    (pad_x, cursor_y + 10, pad_x + 8, strip_bot - 10),
+                    radius=4,
+                    fill=accent_hex,
+                )
+                sy = cursor_y + 14
+                for sline in sub_lines:
+                    if sy + 28 > strip_bot - 6:
+                        break
+                    draw.text((pad_x + 24, sy), sline, fill="#CBD5E1", font=font_sub)
+                    sy += 36
+
+        return img, used_photo
+
+    def _draw_podcast_album_cover(
+        self,
+        *,
+        w: int,
+        h: int,
+        title: str,
+        thesis: str,
+        tags: list[str],
+        section_count: int,
+        user_asset: MediaAsset | None,
+    ) -> tuple[Image.Image, bool]:
+        """1:1 Podcast album sleeve cover for Xiaoyuzhou with concentric vinyl rings & waveform bars."""
+        img = Image.new("RGB", (w, h), "#141124")
+        draw = ImageDraw.Draw(img)
+
+        # Concentric vinyl / acoustic resonance rings in upper-right album pocket
+        vcx, vcy = w - 190, 210
+        for rad, col, width_px in (
+            (290, "#231E3D", 2),
+            (240, "#2E2750", 2),
+            (192, "#3E346B", 2),
+            (146, "#6D5BAE", 2),
+            (100, "#A78BFA", 3),
+            (46, "#2A2347", 14),
+            (16, "#FAF5FF", 3),
+        ):
+            draw.ellipse((vcx - rad, vcy - rad, vcx + rad, vcy + rad), outline=col, width=width_px)
+
+        # Outer album sleeve frame
+        draw.rounded_rectangle((36, 36, w - 36, h - 36), radius=34, outline="#312954", width=3)
+        pad_x = 82
+
+        # Top Episode Pill & Studio Stereo Badge
+        font_badge = self.get_font(24, bold=True)
+        ep_label = f"小宇宙播客 · EP.{section_count:02d}"
+        eb_w = int(measure_text_width(draw, ep_label, font_badge)) + 42
+        draw.rounded_rectangle((pad_x, 82, pad_x + eb_w, 132), radius=25, fill="#8B5CF6")
+        draw.text((pad_x + 21, 91), ep_label, fill="#FFFFFF", font=font_badge)
+
+        font_mono = self.get_font(20, mono=True)
+        spec_txt = "STEREO · 24kHz"
+        sw = measure_text_width(draw, spec_txt, font_mono)
+        draw.text((w - pad_x - sw, 94), spec_txt, fill="#C4B5FD", font=font_mono)
+
+        # Optional album art inset photo
+        framed_photo: Image.Image | None = None
+        if user_asset is not None:
+            framed_photo = self.load_and_frame_user_image(
+                user_asset,
+                (w - pad_x * 2, 336),
+                radius=24,
+                matte_hex="#231D3C",
+            )
+        used_photo = framed_photo is not None
+
+        title_size = 52 if used_photo else (62 if len(title) <= 20 else 54)
+        font_title = self.get_font(title_size, bold=True)
+        title_lines = wrap_mixed_text(
+            draw,
+            title,
+            font_title,
+            max_width=w - pad_x * 2,
+            max_lines=3 if used_photo else 4,
+        )
+        cursor_y = 176
+        for tline in title_lines:
+            draw.text((pad_x, cursor_y), tline, fill="#FAF8FF", font=font_title)
+            cursor_y += int(title_size * 1.32)
+
+        # Acoustic waveform equalizer bars motif
+        wave_y_mid = cursor_y + 30
+        heights = (14, 26, 40, 22, 48, 34, 18, 44, 52, 28, 16, 38, 46, 24, 36, 50, 30, 18, 42, 26, 16, 32, 20, 12)
+        wx = pad_x
+        for b_idx, bh in enumerate(heights):
+            b_col = "#A78BFA" if b_idx % 3 != 2 else "#F472B6"
+            draw.rounded_rectangle(
+                (wx, wave_y_mid - bh // 2, wx + 8, wave_y_mid + bh // 2),
+                radius=4,
+                fill=b_col,
+            )
+            wx += 18
+        cursor_y = wave_y_mid + 44
+
+        if used_photo and framed_photo is not None:
+            photo_top = min(cursor_y + 8, 556)
+            img.paste(framed_photo, (pad_x, photo_top), framed_photo)
+            draw.rounded_rectangle(
+                (pad_x, photo_top, w - pad_x, photo_top + 336),
+                radius=24,
+                outline="#A78BFA",
+                width=3,
+            )
+            if user_asset and user_asset.caption:
+                self.draw_image_caption_pill(
+                    img,
+                    (pad_x, photo_top, w - pad_x, photo_top + 336),
+                    clean_cjk_punctuation(user_asset.caption),
+                )
+                draw = ImageDraw.Draw(img)
+            cursor_y = photo_top + 356
+        else:
+            font_sub = self.get_font(29, bold=False)
+            sub_lines = wrap_mixed_text(draw, thesis, font_sub, max_width=w - pad_x * 2 - 40, max_lines=4)
+            box_h = 46 + len(sub_lines) * 44
+            draw.rounded_rectangle(
+                (pad_x, cursor_y, w - pad_x, cursor_y + box_h),
+                radius=22,
+                fill="#1E1936",
+                outline="#382F60",
+                width=2,
+            )
+            sy = cursor_y + 22
+            for sline in sub_lines:
+                draw.text((pad_x + 24, sy), sline, fill="#DDD6FE", font=font_sub)
+                sy += 44
+
+        # Bottom album liner notes & tags
+        draw.line((pad_x, h - 132, w - pad_x, h - 132), fill="#2E2750", width=2)
+        font_tag = self.get_font(22, bold=False)
+        raw_tags = "  ·  ".join(f"#{t}" for t in tags) or "PODCAST · SHOW NOTES 00:00"
+        clamped_tags = _truncate_line_to_width(draw, raw_tags, font_tag, max_width=w - pad_x * 2)
+        draw.text((pad_x, h - 104), clamped_tags, fill="#A78BFA", font=font_tag)
+
+        return img, used_photo
+
+    def _draw_wechat_magazine_banner(
+        self,
+        *,
+        w: int,
+        h: int,
+        title: str,
+        thesis: str,
+        tags: list[str],
+        sections: list[ContentSection],
+        user_asset: MediaAsset | None,
+    ) -> tuple[Image.Image, bool]:
+        """2.35:1 (1175x500) clean widescreen editorial magazine banner for WeChat Official Account."""
+        img = Image.new("RGB", (w, h), "#FAF6EE")
+        draw = ImageDraw.Draw(img)
+
+        # Double hairline magazine border
+        draw.rectangle((18, 18, w - 18, h - 18), outline="#DDD3C2", width=2)
+        draw.rectangle((26, 26, w - 26, h - 26), outline="#EAE2D3", width=1)
+
+        pad_x = 64
+        # Editorial masthead header
+        draw.rounded_rectangle((pad_x, 48, pad_x + 14, 76), radius=3, fill="#07C160")
+        font_mast = self.get_font(21, bold=True)
+        draw.text((pad_x + 24, 48), "微信公众号 · 精选深度专栏", fill="#07C160", font=font_mast)
+
+        font_issue = self.get_font(18, mono=True)
+        issue_lbl = "EDITORIAL FEATURE · 2.35:1"
+        iw = measure_text_width(draw, issue_lbl, font_issue)
+        draw.text((w - pad_x - iw, 51), issue_lbl, fill="#8A8175", font=font_issue)
+        draw.line((pad_x, 90, w - pad_x, 90), fill="#E2D9C8", width=2)
+
+        # Right-hand column: user editorial photo OR minimalist magazine index card
+        framed_photo: Image.Image | None = None
+        right_w, right_h = 348, 344
+        right_x, right_y = w - pad_x - right_w, 110
+        if user_asset is not None:
+            framed_photo = self.load_and_frame_user_image(
+                user_asset,
+                (right_w, right_h),
+                radius=16,
+                matte_hex="#EFE8DC",
+            )
+        used_photo = framed_photo is not None
+        if used_photo and framed_photo is not None:
+            draw.rounded_rectangle(
+                (right_x + 5, right_y + 5, right_x + right_w + 5, right_y + right_h + 5),
+                radius=16,
+                fill="#E3DAC8",
+            )
+            img.paste(framed_photo, (right_x, right_y), framed_photo)
+            draw.rounded_rectangle(
+                (right_x, right_y, right_x + right_w, right_y + right_h),
+                radius=16,
+                outline="#07C160",
+                width=2,
+            )
+            if user_asset and user_asset.caption:
+                self.draw_image_caption_pill(
+                    img,
+                    (right_x, right_y, right_x + right_w, right_y + right_h),
+                    clean_cjk_punctuation(user_asset.caption),
+                )
+                draw = ImageDraw.Draw(img)
+        else:
+            # Clean magazine colophon / chapter index card
+            draw.rounded_rectangle(
+                (right_x, right_y, right_x + right_w, right_y + right_h),
+                radius=16,
+                fill="#F2ECE0",
+                outline="#DFD6C5",
+                width=2,
+            )
+            font_col_hdr = self.get_font(19, bold=True)
+            draw.text((right_x + 24, right_y + 22), "IN THIS ARTICLE · 导读目录", fill="#07C160", font=font_col_hdr)
+            draw.line((right_x + 24, right_y + 58, right_x + right_w - 24, right_y + 58), fill="#DFD6C5", width=1)
+            font_sec_item = self.get_font(20, bold=False)
+            sy_col = right_y + 78
+            sec_list = sections if sections else [ContentSection(heading=title)]
+            for s_idx, sec_item in enumerate(sec_list[:3], start=1):
+                clean_sh = clean_cjk_punctuation(sec_item.heading, strip_trailing_weak=True)
+                line_txt = _truncate_line_to_width(draw, f"0{s_idx}  {clean_sh}", font_sec_item, max_width=right_w - 48)
+                draw.text((right_x + 24, sy_col), line_txt, fill="#2F2B26", font=font_sec_item)
+                sy_col += 82
+
+        left_max_w = w - pad_x * 2 - right_w - 44
+        title_size = 44 if len(title) > 20 else 48
+        font_title = self.get_font(title_size, bold=True)
+        t_lines = wrap_mixed_text(draw, title, font_title, max_width=left_max_w, max_lines=2)
+        cy = 116
+        for tl in t_lines:
+            draw.text((pad_x, cy), tl, fill="#191715", font=font_title)
+            cy += int(title_size * 1.32)
+
+        # Emerald left-rule editorial quote digest
+        cy += 16
+        font_sub = self.get_font(23, bold=False)
+        sub_lines = wrap_mixed_text(draw, thesis, font_sub, max_width=left_max_w - 26, max_lines=2)
+        if sub_lines and cy + 44 < h - 78:
+            q_bot = min(h - 76, cy + len(sub_lines) * 34 + 8)
+            draw.rounded_rectangle((pad_x, cy + 4, pad_x + 5, q_bot), radius=2, fill="#07C160")
+            qy = cy + 2
+            for sl in sub_lines:
+                if qy + 26 > h - 72:
+                    break
+                draw.text((pad_x + 20, qy), sl, fill="#5C554C", font=font_sub)
+                qy += 34
+
+        # Bottom editorial tag line
+        font_tag = self.get_font(19, bold=False)
+        raw_tags = "  /  ".join(f"#{t}" for t in tags[:3]) or "CONTENT SPACE · 精选长文"
+        tag_str = _truncate_line_to_width(draw, raw_tags, font_tag, max_width=left_max_w)
+        draw.text((pad_x, h - 64), tag_str, fill="#7D7468", font=font_tag)
+
+        return img, used_photo
+
+    def _draw_zhihu_column_cover(
+        self,
+        *,
+        w: int,
+        h: int,
+        title: str,
+        thesis: str,
+        tags: list[str],
+        user_asset: MediaAsset | None,
+    ) -> tuple[Image.Image, bool]:
+        """16:9 Intellectual column cover for Zhihu with architectural blueprint accents & thesis card."""
+        img = Image.new("RGB", (w, h), "#F4F8FD")
+        draw = ImageDraw.Draw(img)
+
+        # Subtle architectural grid lines
+        for gx in range(160, w, 160):
+            draw.line((gx, 0, gx, h), fill="#E7EFFA", width=1)
+        for gy in range(144, h, 144):
+            draw.line((0, gy, w, gy), fill="#E7EFFA", width=1)
+
+        draw.rectangle((0, 0, w, 10), fill="#056DE8")
+        pad_x = 84
+
+        framed_photo: Image.Image | None = None
+        if user_asset is not None:
+            framed_photo = self.load_and_frame_user_image(
+                user_asset,
+                (408, 496),
+                radius=22,
+                matte_hex="#E4EDF9",
+            )
+        used_photo = framed_photo is not None
+        if used_photo and framed_photo is not None:
+            px, py = w - pad_x - 408, 112
+            img.paste(framed_photo, (px, py), framed_photo)
+            draw.rounded_rectangle((px, py, px + 408, py + 496), radius=22, outline="#056DE8", width=3)
+            if user_asset and user_asset.caption:
+                self.draw_image_caption_pill(
+                    img,
+                    (px, py, px + 408, py + 496),
+                    clean_cjk_punctuation(user_asset.caption),
+                )
+                draw = ImageDraw.Draw(img)
+
+        text_max_w = (w - pad_x * 2 - 444) if used_photo else (w - pad_x * 2 - 20)
+
+        font_badge = self.get_font(24, bold=True)
+        lbl = "知乎专栏 · 深度洞察"
+        bw = int(measure_text_width(draw, lbl, font_badge)) + 40
+        draw.rounded_rectangle((pad_x, 66, pad_x + bw, 114), radius=10, fill="#056DE8")
+        draw.text((pad_x + 20, 74), lbl, fill="#FFFFFF", font=font_badge)
+
+        title_size = 50 if (used_photo or len(title) > 24) else 58
+        font_title = self.get_font(title_size, bold=True)
+        t_lines = wrap_mixed_text(draw, title, font_title, max_width=text_max_w, max_lines=3)
+        cy = 148
+        for tl in t_lines:
+            draw.text((pad_x, cy), tl, fill="#0F172A", font=font_title)
+            cy += int(title_size * 1.30)
+
+        cy += 22
+        # Elevated white thesis card
+        font_th_lbl = self.get_font(20, bold=True)
+        font_sub = self.get_font(26, bold=False)
+        sub_lines = wrap_mixed_text(draw, thesis, font_sub, max_width=text_max_w - 56, max_lines=2)
+        card_bot = min(602, cy + 68 + len(sub_lines) * 38 + 18)
+        if card_bot - cy >= 96:
+            draw.rounded_rectangle(
+                (pad_x, cy, pad_x + text_max_w, card_bot),
+                radius=18,
+                fill="#FFFFFF",
+                outline="#CBD5E1",
+                width=2,
+            )
+            draw.rounded_rectangle((pad_x, cy + 14, pad_x + 8, card_bot - 14), radius=4, fill="#056DE8")
+            draw.text((pad_x + 28, cy + 18), "核心结论 · THESIS FIRST", fill="#056DE8", font=font_th_lbl)
+            sy = cy + 56
+            for sl in sub_lines:
+                if sy + 28 > card_bot - 10:
+                    break
+                draw.text((pad_x + 28, sy), sl, fill="#334155", font=font_sub)
+                sy += 38
+
+        # Bottom intellectual topic pills
+        font_tag = self.get_font(21, bold=False)
+        tx = pad_x
+        for tag in tags[:4]:
+            t_lbl = _truncate_line_to_width(draw, f"#{tag}", font_tag, max_width=240)
+            tw = int(measure_text_width(draw, t_lbl, font_tag)) + 30
+            if tx + tw > pad_x + text_max_w:
+                break
+            draw.rounded_rectangle((tx, 632, tx + tw, 672), radius=20, fill="#E0ECFF")
+            draw.text((tx + 15, 639), t_lbl, fill="#056DE8", font=font_tag)
+            tx += tw + 12
+
+        return img, used_photo
+
+    def _draw_csdn_developer_cover(
+        self,
+        *,
+        w: int,
+        h: int,
+        title: str,
+        thesis: str,
+        tags: list[str],
+        user_asset: MediaAsset | None,
+    ) -> tuple[Image.Image, bool]:
+        """16:9 Developer IDE / architecture terminal card cover for CSDN."""
+        img = Image.new("RGB", (w, h), "#0B0F17")
+        draw = ImageDraw.Draw(img)
+
+        # Elevated IDE window container
+        win_x0, win_y0, win_x1, win_y1 = 44, 36, w - 44, h - 36
+        draw.rounded_rectangle((win_x0, win_y0, win_x1, win_y1), radius=22, fill="#131924", outline="#2A3447", width=2)
+        draw.rounded_rectangle((win_x0, win_y0, win_x1, win_y0 + 56), radius=22, fill="#0D121B")
+        draw.rectangle((win_x0, win_y0 + 36, win_x1, win_y0 + 56), fill="#0D121B")
+        draw.line((win_x0, win_y0 + 56, win_x1, win_y0 + 56), fill="#2A3447", width=2)
+
+        # macOS terminal dots + tab filename + CSDN badge
+        for dx, col in enumerate(("#FF5F56", "#FFBD2E", "#27C93F")):
+            cx = win_x0 + 26 + dx * 24
+            draw.ellipse((cx, win_y0 + 21, cx + 14, win_y0 + 35), fill=col)
+
+        font_mono = self.get_font(20, mono=True)
+        draw.text((win_x0 + 114, win_y0 + 16), "architecture_practice.md  ·  [TOC]", fill="#8B949E", font=font_mono)
+
+        font_badge = self.get_font(21, bold=True)
+        lbl = "CSDN · 硬核技术实践"
+        bw = int(measure_text_width(draw, lbl, font_badge)) + 34
+        draw.rounded_rectangle((win_x1 - bw - 22, win_y0 + 11, win_x1 - 22, win_y0 + 47), radius=10, fill="#FC5531")
+        draw.text((win_x1 - bw - 5, win_y0 + 15), lbl, fill="#FFFFFF", font=font_badge)
+
+        # Left IDE line-number gutter
+        font_gutter = self.get_font(20, mono=True)
+        for ln_idx in range(1, 11):
+            gy = win_y0 + 82 + (ln_idx - 1) * 52
+            if gy + 24 > win_y1 - 24:
+                break
+            draw.text((win_x0 + 24, gy), f"{ln_idx:02d}", fill="#3B465B", font=font_gutter)
+        draw.line((win_x0 + 72, win_y0 + 58, win_x0 + 72, win_y1 - 2), fill="#1F2838", width=2)
+
+        pad_x = win_x0 + 102
+        framed_photo: Image.Image | None = None
+        if user_asset is not None:
+            framed_photo = self.load_and_frame_user_image(
+                user_asset,
+                (384, 444),
+                radius=18,
+                matte_hex="#1D2636",
+            )
+        used_photo = framed_photo is not None
+        if used_photo and framed_photo is not None:
+            px, py = win_x1 - 384 - 36, win_y0 + 92
+            img.paste(framed_photo, (px, py), framed_photo)
+            draw.rounded_rectangle((px, py, px + 384, py + 444), radius=18, outline="#FC5531", width=2)
+            if user_asset and user_asset.caption:
+                self.draw_image_caption_pill(
+                    img,
+                    (px, py, px + 384, py + 444),
+                    clean_cjk_punctuation(user_asset.caption),
+                )
+                draw = ImageDraw.Draw(img)
+
+        text_max_w = (win_x1 - pad_x - 448) if used_photo else (win_x1 - pad_x - 48)
+        title_size = 48 if (used_photo or len(title) > 24) else 56
+        font_title = self.get_font(title_size, bold=True)
+        t_lines = wrap_mixed_text(draw, title, font_title, max_width=text_max_w, max_lines=3)
+        cy = win_y0 + 94
+        for tl in t_lines:
+            draw.text((pad_x, cy), tl, fill="#F0F6FC", font=font_title)
+            cy += int(title_size * 1.30)
+
+        cy += 20
+        font_sub = self.get_font(25, bold=False)
+        sub_lines = wrap_mixed_text(draw, thesis, font_sub, max_width=text_max_w - 40, max_lines=2)
+        box_bot = min(win_y1 - 96, cy + 28 + len(sub_lines) * 38)
+        if sub_lines and box_bot - cy >= 64:
+            draw.rounded_rectangle(
+                (pad_x, cy, pad_x + text_max_w, box_bot),
+                radius=14,
+                fill="#0D121B",
+                outline="#283449",
+                width=2,
+            )
+            sy = cy + 14
+            for sl in sub_lines:
+                if sy + 26 > box_bot - 8:
+                    break
+                draw.text((pad_x + 20, sy), sl, fill="#94A3B8", font=font_sub)
+                sy += 38
+
+        tag_expr = "tags = [" + ", ".join(f'"{t}"' for t in (tags[:3] or ["架构", "工程实践"])) + "]"
+        clamped_expr = _truncate_line_to_width(draw, tag_expr, font_mono, max_width=text_max_w)
+        draw.text((pad_x, win_y1 - 62), clamped_expr, fill="#38BDF8", font=font_mono)
+
+        return img, used_photo
+
+    def _draw_x_social_cover(
+        self,
+        *,
+        w: int,
+        h: int,
+        title: str,
+        thesis: str,
+        tags: list[str],
+        section_count: int,
+        user_asset: MediaAsset | None,
+    ) -> tuple[Image.Image, bool]:
+        """16:9 Modern social quote/thread card cover for X (Twitter)."""
+        img = Image.new("RGB", (w, h), "#07090D")
+        draw = ImageDraw.Draw(img)
+
+        # Elevated dark social card
+        cx0, cy0, cx1, cy1 = 56, 44, w - 56, h - 44
+        draw.rounded_rectangle((cx0, cy0, cx1, cy1), radius=28, fill="#12161D", outline="#2F3336", width=2)
+
+        pad_x = cx0 + 48
+        # Social author header + thread pill
+        av_x, av_y = pad_x, cy0 + 38
+        draw.ellipse((av_x, av_y, av_x + 56, av_y + 56), fill="#1D9BF0")
+        font_av = self.get_font(26, bold=True)
+        draw.text((av_x + 19, av_y + 11), "X", fill="#FFFFFF", font=font_av)
+
+        font_author = self.get_font(24, bold=True)
+        font_handle = self.get_font(20, bold=False)
+        draw.text((av_x + 74, av_y + 2), "Content Space", fill="#F7F9F9", font=font_author)
+        draw.text((av_x + 74, av_y + 32), "@contentspace · KEY INSIGHTS THREAD", fill="#71767B", font=font_handle)
+
+        thread_badge = f"1 / {section_count} THREAD"
+        font_tb = self.get_font(21, bold=True)
+        tb_w = int(measure_text_width(draw, thread_badge, font_tb)) + 36
+        draw.rounded_rectangle((cx1 - tb_w - 44, av_y + 8, cx1 - 44, av_y + 48), radius=20, fill="#162D42", outline="#1D9BF0", width=2)
+        draw.text((cx1 - tb_w - 26, av_y + 14), thread_badge, fill="#1D9BF0", font=font_tb)
+
+        framed_photo: Image.Image | None = None
+        if user_asset is not None:
+            framed_photo = self.load_and_frame_user_image(
+                user_asset,
+                (384, 424),
+                radius=20,
+                matte_hex="#1D232E",
+            )
+        used_photo = framed_photo is not None
+        if used_photo and framed_photo is not None:
+            px, py = cx1 - 384 - 44, cy0 + 128
+            img.paste(framed_photo, (px, py), framed_photo)
+            draw.rounded_rectangle((px, py, px + 384, py + 424), radius=20, outline="#2F3336", width=2)
+            if user_asset and user_asset.caption:
+                self.draw_image_caption_pill(
+                    img,
+                    (px, py, px + 384, py + 424),
+                    clean_cjk_punctuation(user_asset.caption),
+                )
+                draw = ImageDraw.Draw(img)
+
+        text_max_w = (cx1 - pad_x - 452) if used_photo else (cx1 - pad_x - 48)
+        title_size = 50 if (used_photo or len(title) > 24) else 58
+        font_title = self.get_font(title_size, bold=True)
+        t_lines = wrap_mixed_text(draw, title, font_title, max_width=text_max_w, max_lines=3)
+        cy = cy0 + 132
+        for tl in t_lines:
+            draw.text((pad_x, cy), tl, fill="#F7F9F9", font=font_title)
+            cy += int(title_size * 1.28)
+
+        cy += 18
+        font_sub = self.get_font(27, bold=False)
+        sub_lines = wrap_mixed_text(draw, thesis, font_sub, max_width=text_max_w - 28, max_lines=2)
+        if sub_lines and cy + 40 < cy1 - 92:
+            q_bot = min(cy1 - 90, cy + len(sub_lines) * 38 + 8)
+            draw.rounded_rectangle((pad_x, cy + 4, pad_x + 6, q_bot), radius=3, fill="#1D9BF0")
+            sy = cy + 2
+            for sl in sub_lines:
+                if sy + 28 > cy1 - 88:
+                    break
+                draw.text((pad_x + 22, sy), sl, fill="#8B98A5", font=font_sub)
+                sy += 38
+
+        draw.line((pad_x, cy1 - 76, pad_x + text_max_w, cy1 - 76), fill="#2F3336", width=1)
+        font_tag = self.get_font(22, bold=False)
+        raw_tags = "   ".join(f"#{t}" for t in tags[:4]) or "#CreatorWorkflow   #Insights"
+        clamped_tags = _truncate_line_to_width(draw, raw_tags, font_tag, max_width=text_max_w)
+        draw.text((pad_x, cy1 - 56), clamped_tags, fill="#1D9BF0", font=font_tag)
+
+        return img, used_photo
 
     # ------------------------------------------------------------------
     # 3. WeChat Official Account XSS-Hardened Inline-CSS HTML Compiler
@@ -1207,15 +2188,18 @@ class VisualCardRenderer:
         # Step 3: Render structured blocks into inline-CSS WeChat HTML
         html_blocks: list[str] = []
         clean_doc_title = _strip_all_html_tags(ir.title or "").strip()
+        norm_doc_title_key = _norm_heading_match_key(clean_doc_title)
+        norm_thesis_text = normalize_editorial_hook(ir.core_thesis) if ir.core_thesis else ""
 
-        if ir.core_thesis:
+        if norm_thesis_text:
             thesis_sanitized = self._sanitize_prose_and_stash_links(
-                ir.core_thesis,
+                norm_thesis_text,
                 nonce=nonce,
                 register_fn=register_footnote,
                 link_tokens=link_tokens,
                 inline_code_tokens=inline_code_tokens,
             ).strip()
+            thesis_sanitized = normalize_editorial_hook(thesis_sanitized) or thesis_sanitized
             if thesis_sanitized:
                 thesis_html = self._format_inline_markdown(thesis_sanitized, link_tokens, inline_code_tokens)
                 html_blocks.append(
@@ -1282,7 +2266,7 @@ class VisualCardRenderer:
                 h_text = h_match.group(2).strip()
                 if not h_text:
                     continue
-                if level == 1 and clean_doc_title and h_text.lower() == clean_doc_title.lower():
+                if level <= 2 and norm_doc_title_key and _norm_heading_match_key(h_text) == norm_doc_title_key:
                     continue
                 if level <= 2:
                     section_counter += 1
@@ -1313,7 +2297,9 @@ class VisualCardRenderer:
                 flush_para()
                 flush_list()
                 q_text = stripped.lstrip(">").strip()
-                if q_text and q_text != _strip_all_html_tags(ir.core_thesis or "").strip():
+                norm_q = _norm_heading_match_key(q_text)
+                norm_th = _norm_heading_match_key(norm_thesis_text)
+                if q_text and (not norm_th or norm_q != norm_th):
                     html_blocks.append(
                         '<blockquote style="margin: 16px 0 20px 0; padding: 12px 16px; '
                         "border-left: 3px solid #d95d39; background-color: #f8f5f0; "
